@@ -6,6 +6,13 @@ import AegirCore
 
 // MARK: - aegird entry point (runs as root via launchd, com.aegir.daemon)
 
+// A client that disconnects before reading our response must never take the
+// daemon down: writing to such a socket raises SIGPIPE, whose default action
+// is to terminate the process (silently — no stderr, then launchd KeepAlive
+// restarts us and in-flight clients see EOF). Ignore it; write() returns
+// EPIPE instead, which writeResponse already tolerates.
+signal(SIGPIPE, SIG_IGN)
+
 let startDate = Date()
 let logger = FileLogger.shared
 logger.setup()

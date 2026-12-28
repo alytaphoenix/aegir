@@ -205,7 +205,16 @@ public final class CommandHandler: @unchecked Sendable {
     }
 
     private func writeResponse(_ response: AegirResponse, to fd: Int32) {
-        guard let line = try? response.encodedLine() else { return }
+        // If encoding ever fails (e.g. a non-finite double in a payload),
+        // fall back to a plain error line — never close the connection
+        // without writing anything (clients read that as "empty response").
+        let line: String
+        if let encoded = try? response.encodedLine() {
+            line = encoded
+        } else {
+            line = "{\"ok\":false,\"error\":\"daemon failed to encode its response\"}\n"
+            context.logger.daemon("writeResponse: response encoding failed; sent fallback error")
+        }
         let bytes = Array(line.utf8)
         bytes.withUnsafeBytes { buf in
             guard let base = buf.baseAddress else { return }

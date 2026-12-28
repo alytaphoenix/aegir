@@ -78,7 +78,7 @@ public final class StatsProvider: @unchecked Sendable {
             let parts = line.split(separator: " ", omittingEmptySubsequences: true)
             guard parts.count >= 5,
                   let pid = Int(parts[0]),
-                  let cpu = Double(parts[1]),
+                  let cpu = Double(parts[1]), cpu.isFinite,
                   let rssKB = Int(parts[2]) else { continue }
             let etime = String(parts[3])
             let command = parts[4...].joined(separator: " ")

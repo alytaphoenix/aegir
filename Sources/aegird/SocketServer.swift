@@ -92,10 +92,17 @@ public final class SocketServer: @unchecked Sendable {
                 }
                 if clientFD < 0 {
                     if errno == EINTR { continue }
-                    if self.running {
-                        FileLogger.shared.daemon("accept(\(self.path)) failed: \(strerrorString(errno))")
+                    if !self.running { break }
+                    // Transient errors (EMFILE, ECONNABORTED, ENOMEM...) must
+                    // not kill the accept loop — log, back off briefly, retry.
+                    // Only a bad listener fd (EBADF/EINVAL) is fatal.
+                    if errno == EBADF || errno == EINVAL {
+                        FileLogger.shared.daemon("accept(\(self.path)) failed fatally: \(strerrorString(errno))")
+                        break
                     }
-                    break
+                    FileLogger.shared.daemon("accept(\(self.path)) failed: \(strerrorString(errno)); retrying")
+                    usleep(100_000)
+                    continue
                 }
                 let fd = clientFD
                 // Each connection is handled on its own task.
