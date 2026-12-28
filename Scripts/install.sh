@@ -268,8 +268,20 @@ fi
 step "Installing binaries to $PREFIX/bin"
 install -o root -g wheel -m 0755 "$REPO_ROOT/.build/release/aegir" "$PREFIX/bin/aegir"
 install -o root -g wheel -m 0755 "$REPO_ROOT/.build/release/aegird" "$PREFIX/bin/aegird"
+if [[ -f "$REPO_ROOT/.build/release/AegirBar" ]]; then
+    install -o root -g wheel -m 0755 "$REPO_ROOT/.build/release/AegirBar" "$PREFIX/bin/AegirBar"
+fi
 # The launcher is the only setuid binary in the system: root:wheel 4755.
 install -o root -g wheel -m 4755 "$REPO_ROOT/Launcher/aegir-splash" "$PREFIX/bin/aegir-splash"
+
+# Put the CLI (and the menu bar app) on the default PATH.
+mkdir -p /usr/local/bin
+ln -sfn "$PREFIX/bin/aegir" /usr/local/bin/aegir
+ln -sfn "$PREFIX/bin/aegir-splash" /usr/local/bin/aegir-splash
+if [[ -f "$PREFIX/bin/AegirBar" ]]; then
+    ln -sfn "$PREFIX/bin/AegirBar" /usr/local/bin/AegirBar
+fi
+echo "linked aegir, aegir-splash$( [[ -f "$PREFIX/bin/AegirBar" ]] && echo ", AegirBar" ) into /usr/local/bin"
 
 # --- launchd -------------------------------------------------------------
 

@@ -98,6 +98,9 @@ fi
 
 step "Removing aegir files"
 
+rm -f /usr/local/bin/aegir /usr/local/bin/aegir-splash /usr/local/bin/AegirBar
+echo "removed /usr/local/bin symlinks"
+
 rm -rf "$PREFIX"
 echo "removed $PREFIX"
 
