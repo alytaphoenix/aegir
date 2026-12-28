@@ -1,0 +1,4 @@
+.build/
+Launcher/aegir-splash
+*.o
+.DS_Store

@@ -1,0 +1,193 @@
+import XCTest
+@testable import AegirCore
+
+final class ProtocolTests: XCTestCase {
+    func testRequestRoundTrip() throws {
+        let req = AegirRequest(cmd: .jailSet, on: true)
+        let line = try req.encodedLine()
+        XCTAssertTrue(line.hasSuffix("\n"))
+        let decoded = try AegirRequest.decodeLine(line)
+        XCTAssertEqual(decoded.cmd, .jailSet)
+        XCTAssertEqual(decoded.on, true)
+        XCTAssertNil(decoded.version)
+    }
+
+    func testRequestDecodesPartialJSON() throws {
+        // Only cmd present; everything else optional.
+        let decoded = try AegirRequest.decodeLine(#"{"cmd":"stats"}"#)
+        XCTAssertEqual(decoded.cmd, .stats)
+        XCTAssertNil(decoded.on)
+    }
+
+    func testRequestDecodesUpdateModel() throws {
+        let decoded = try AegirRequest.decodeLine(
+            #"{"cmd":"update.model","repo":"mlx-community/Qwen3.8-27B-4bit","revision":"main"}"#)
+        XCTAssertEqual(decoded.cmd, .updateModel)
+        XCTAssertEqual(decoded.repo, "mlx-community/Qwen3.8-27B-4bit")
+        XCTAssertEqual(decoded.revision, "main")
+    }
+
+    func testRequestIgnoresUnknownFields() throws {
+        let decoded = try AegirRequest.decodeLine(#"{"cmd":"ping","bogus":42}"#)
+        XCTAssertEqual(decoded.cmd, .ping)
+    }
+
+    func testResponseRoundTrip() throws {
+        let resp = AegirResponse.success(.object(["version": .string("1.4.0"), "n": .int(3)]))
+        let decoded = try AegirResponse.decodeLine(try resp.encodedLine())
+        XCTAssertTrue(decoded.ok)
+        XCTAssertEqual(decoded.data?.objectValue?["version"]?.stringValue, "1.4.0")
+        XCTAssertNil(decoded.error)
+    }
+
+    func testFailureResponse() throws {
+        let resp = AegirResponse.failure("permission denied")
+        let decoded = try AegirResponse.decodeLine(try resp.encodedLine())
+        XCTAssertFalse(decoded.ok)
+        XCTAssertEqual(decoded.error, "permission denied")
+    }
+
+    func testCommandMutationClassification() {
+        XCTAssertTrue(AegirCommand.jailSet.isMutating)
+        XCTAssertTrue(AegirCommand.jailTest.isMutating)
+        XCTAssertTrue(AegirCommand.updateEngine.isMutating)
+        XCTAssertTrue(AegirCommand.updateModel.isMutating)
+        XCTAssertFalse(AegirCommand.stats.isMutating)
+        XCTAssertFalse(AegirCommand.modelsList.isMutating)
+        XCTAssertFalse(AegirCommand.updateCheck.isMutating)
+        XCTAssertFalse(AegirCommand.ping.isMutating)
+    }
+
+    func testStatsSafeClassification() {
+        XCTAssertTrue(AegirCommand.stats.isStatsSafe)
+        XCTAssertTrue(AegirCommand.ping.isStatsSafe)
+        XCTAssertFalse(AegirCommand.jailSet.isStatsSafe)
+        XCTAssertFalse(AegirCommand.modelsList.isStatsSafe)
+        XCTAssertFalse(AegirCommand.updateCheck.isStatsSafe)
+    }
+
+    func testStatsPayloadRoundTrip() throws {
+        let stats = AegirStats(
+            daemonVersion: AegirVersion,
+            uptimeSeconds: 42,
+            jail: JailStats(on: true, pfEnabled: true, anchorLoaded: true,
+                            rules: [RuleStat(rule: "block out from user _splash to any",
+                                             evaluations: 10, packets: 4, bytes: 533)]),
+            splash: SplashStats(running: true, engineVersion: "1.4.0",
+                                processes: [SplashProcess(pid: 123, cpuPercent: 95.5,
+                                                          memBytes: 18_000_000_000,
+                                                          etime: "04:12", command: "splash serve")]),
+            storage: StorageStats(modelsBytes: 1000, cacheBytes: 2000, modelCount: 1),
+            updates: UpdateStats(lastCheck: nil, engineCurrent: "1.4.0",
+                                 engineLatest: "1.4.1", updateAvailable: true),
+            logs: LogsStats(dir: "/var/log/aegir", readableWithoutSudo: false,
+                            files: [LogFileInfo(name: "aegird.log", bytes: 100, mtime: nil)])
+        )
+        let value = try stats.toJSONValue()
+        let data = try JSONEncoder().encode(value)
+        let decoded = try JSONDecoder().decode(AegirStats.self, from: data)
+        XCTAssertEqual(decoded.jail.rules.first?.packets, 4)
+        XCTAssertEqual(decoded.splash.processes.first?.pid, 123)
+        XCTAssertTrue(decoded.updates.updateAvailable)
+        XCTAssertFalse(decoded.logs.readableWithoutSudo)
+    }
+
+    func testStateRoundTrip() throws {
+        var state = AegirState(jailOn: true, pfEnabledByUs: true, engineVersion: "1.4.0")
+        state.models.append(ModelRecord(repo: "a/b", revision: "main", sizeBytes: 5,
+                                        fileCount: 2, installedAt: "2026-01-01T00:00:00Z"))
+        let data = try JSONEncoder().encode(state)
+        let decoded = try JSONDecoder().decode(AegirState.self, from: data)
+        XCTAssertTrue(decoded.jailOn)
+        XCTAssertTrue(decoded.pfEnabledByUs)
+        XCTAssertEqual(decoded.models.first?.repo, "a/b")
+    }
+
+    func testManifestRoundTrip() throws {
+        let manifest = EngineManifest(engines: ["1.4.0": EnginePin(sha256: "abc123", url: nil)])
+        let data = try JSONEncoder().encode(manifest)
+        let decoded = try JSONDecoder().decode(EngineManifest.self, from: data)
+        XCTAssertEqual(decoded.engines["1.4.0"]?.sha256, "abc123")
+    }
+}
+
+final class PFRulesTests: XCTestCase {
+    func testJailRulesTextContent() {
+        let text = PFRules.jailRulesText
+        XCTAssertTrue(text.contains("block out from user _splash to any"))
+        XCTAssertTrue(text.contains("pass out on lo0 from user _splash to any"))
+        // block must come before pass (last-match-wins semantics)
+        let blockIdx = text.range(of: "block out")!.lowerBound
+        let passIdx = text.range(of: "pass out on lo0")!.lowerBound
+        XCTAssertLessThan(blockIdx, passIdx)
+    }
+
+    func testParseRuleStats() {
+        let sample = """
+        @0 block out from user _splash to any
+          [ Evaluations: 12        Packets: 4         Bytes: 533         States: 0     ]
+          [ Inserted: 1          States Creations: 0                                 ]
+        @1 pass out on lo0 from user _splash to any
+          [ Evaluations: 99        Packets: 50        Bytes: 102400      States: 0     ]
+        """
+        let rules = PFRules.parseRuleStats(sample)
+        XCTAssertEqual(rules.count, 2)
+        XCTAssertEqual(rules[0].rule, "block out from user _splash to any")
+        XCTAssertEqual(rules[0].evaluations, 12)
+        XCTAssertEqual(rules[0].packets, 4)
+        XCTAssertEqual(rules[0].bytes, 533)
+        XCTAssertEqual(rules[1].rule, "pass out on lo0 from user _splash to any")
+        XCTAssertEqual(rules[1].packets, 50)
+        XCTAssertEqual(rules[1].bytes, 102400)
+    }
+
+    func testParseRuleStatsEmpty() {
+        XCTAssertTrue(PFRules.parseRuleStats("").isEmpty)
+        XCTAssertTrue(PFRules.parseRuleStats("no rules here").isEmpty)
+    }
+
+    func testParseRuleStatsAccumulatesCounterLines() {
+        // Some pfctl versions split counters across multiple bracket lines.
+        let sample = """
+        @0 block out from user _splash to any
+          [ Evaluations: 5         Packets: 2         Bytes: 100         States: 0     ]
+          [ Evaluations: 3         Packets: 1         Bytes: 50          States: 0     ]
+        """
+        let rules = PFRules.parseRuleStats(sample)
+        XCTAssertEqual(rules.count, 1)
+        XCTAssertEqual(rules[0].evaluations, 8)
+        XCTAssertEqual(rules[0].packets, 3)
+        XCTAssertEqual(rules[0].bytes, 150)
+    }
+}
+
+final class SemverTests: XCTestCase {
+    func testLessThan() {
+        XCTAssertTrue(Semver.lessThan("1.4.0", "1.4.1"))
+        XCTAssertTrue(Semver.lessThan("1.4.0", "1.5.0"))
+        XCTAssertTrue(Semver.lessThan("1.4.0", "2.0.0"))
+        XCTAssertTrue(Semver.lessThan("1.3.9", "1.4.0"))
+        XCTAssertFalse(Semver.lessThan("1.4.1", "1.4.0"))
+        XCTAssertFalse(Semver.lessThan("1.4.0", "1.4.0"))
+        XCTAssertFalse(Semver.lessThan("2.0.0", "1.9.9"))
+    }
+
+    func testDifferentLengths() {
+        XCTAssertTrue(Semver.lessThan("1.4", "1.4.1"))
+        XCTAssertFalse(Semver.lessThan("1.4.1", "1.4"))
+        XCTAssertTrue(Semver.lessThan("1.4", "1.5"))
+    }
+}
+
+final class PathsTests: XCTestCase {
+    func testSocketPathsAreShortEnough() {
+        // sockaddr_un.sun_path is 104 bytes on macOS.
+        XCTAssertLessThan(AegirPaths.statsSocket.utf8.count, 104)
+        XCTAssertLessThan(AegirPaths.controlSocket.utf8.count, 104)
+    }
+
+    func testAnchorName() {
+        XCTAssertEqual(AegirPaths.pfAnchor, "com.aegir.jail")
+        XCTAssertEqual(AegirPaths.serviceUser, "_splash")
+    }
+}

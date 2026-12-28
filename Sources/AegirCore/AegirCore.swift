@@ -1,0 +1,508 @@
+// AegirCore — shared types, paths, and helpers for aegir and aegird.
+
+public let AegirVersion = "0.1.0"
+
+// MARK: - Paths
+
+public enum AegirPaths {
+    public static let prefix = "/Library/Aegir"
+    public static let binDir = "\(prefix)/bin"
+    public static let cliBinary = "\(binDir)/aegir"
+    public static let daemonBinary = "\(binDir)/aegird"
+    public static let launcherBinary = "\(binDir)/aegir-splash"
+    public static let manifest = "\(prefix)/manifest.json"
+    public static let enginesDir = "\(prefix)/engines/splash"
+    public static let currentEngineSymlink = "\(enginesDir)/current"
+
+    public static let dbDir = "/var/db/aegir"
+    public static let ownerFile = "\(dbDir)/owner"
+    public static let configFile = "\(dbDir)/config.json"
+    public static let stateFile = "\(dbDir)/state.json"
+    public static let pfRulesFile = "\(dbDir)/pf/jail.rules"
+    public static let stagingDir = "\(dbDir)/staging"
+    public static let modelsDir = "\(dbDir)/models"
+    public static let cacheDir = "\(dbDir)/cache"
+    public static let tmpDir = "\(dbDir)/tmp"
+    public static let homeDir = "\(dbDir)/home"
+
+    public static let logDir = "/var/log/aegir"
+    public static let daemonLog = "\(logDir)/aegird.log"
+    public static let auditLog = "\(logDir)/audit.log"
+    public static let brokerLog = "\(logDir)/broker.log"
+
+    public static let runDir = "/var/run/aegir"
+    public static let statsSocket = "\(runDir)/stats.sock"
+    public static let controlSocket = "\(runDir)/control.sock"
+
+    public static let launchdPlist = "/Library/LaunchDaemons/com.aegir.daemon.plist"
+    public static let pfConf = "/etc/pf.conf"
+
+    public static let serviceUser = "_splash"
+    public static let serviceGroup = "_splash"
+    public static let pfAnchor = "com.aegir.jail"
+
+    /// The engine binary the launcher execs (through the root-owned `current` symlink).
+    public static let engineBinary = "\(currentEngineSymlink)/splash"
+}
+
+// MARK: - Protocol
+
+/// Commands understood by the daemon. Raw values are the wire names.
+public enum AegirCommand: String, Codable, Sendable {
+    case ping
+    case stats
+    case jailSet = "jail.set"
+    case jailTest = "jail.test"
+    case updateCheck = "update.check"
+    case updateEngine = "update.engine"
+    case updateModel = "update.model"
+    case modelsList = "models.list"
+
+    /// Commands that change system state and therefore require the peer to be
+    /// root or the registered owner uid on the control socket.
+    public var isMutating: Bool {
+        switch self {
+        case .jailSet, .jailTest, .updateEngine, .updateModel: true
+        case .ping, .stats, .updateCheck, .modelsList: false
+        }
+    }
+
+    /// Commands the stats socket will answer. Everything else is control-only.
+    public var isStatsSafe: Bool {
+        switch self {
+        case .ping, .stats: true
+        default: false
+        }
+    }
+}
+
+/// A single-line NDJSON request. All fields except `cmd` are optional;
+/// unknown fields are ignored by the decoder.
+public struct AegirRequest: Codable, Sendable {
+    public var cmd: AegirCommand
+    public var on: Bool?
+    public var version: String?
+    public var repo: String?
+    public var revision: String?
+    public var allowUnpinned: Bool?
+
+    public init(cmd: AegirCommand, on: Bool? = nil, version: String? = nil,
+                repo: String? = nil, revision: String? = nil, allowUnpinned: Bool? = nil) {
+        self.cmd = cmd
+        self.on = on
+        self.version = version
+        self.repo = repo
+        self.revision = revision
+        self.allowUnpinned = allowUnpinned
+    }
+
+    public func encodedLine() throws -> String {
+        let data = try JSONEncoder().encode(self)
+        return String(decoding: data, as: UTF8.self) + "\n"
+    }
+
+    public static func decodeLine(_ line: String) throws -> AegirRequest {
+        try JSONDecoder().decode(AegirRequest.self, from: Data(line.utf8))
+    }
+}
+
+/// Arbitrary JSON value for flexible response payloads.
+public enum JSONValue: Codable, Sendable, Equatable {
+    case null
+    case bool(Bool)
+    case int(Int)
+    case double(Double)
+    case string(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() { self = .null }
+        else if let v = try? c.decode(Bool.self) { self = .bool(v) }
+        else if let v = try? c.decode(Int.self) { self = .int(v) }
+        else if let v = try? c.decode(Double.self) { self = .double(v) }
+        else if let v = try? c.decode(String.self) { self = .string(v) }
+        else if let v = try? c.decode([JSONValue].self) { self = .array(v) }
+        else { self = .object(try c.decode([String: JSONValue].self)) }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .null: try c.encodeNil()
+        case .bool(let v): try c.encode(v)
+        case .int(let v): try c.encode(v)
+        case .double(let v): try c.encode(v)
+        case .string(let v): try c.encode(v)
+        case .array(let v): try c.encode(v)
+        case .object(let v): try c.encode(v)
+        }
+    }
+
+    public var objectValue: [String: JSONValue]? {
+        if case .object(let o) = self { o } else { nil }
+    }
+
+    public var stringValue: String? {
+        if case .string(let s) = self { s } else { nil }
+    }
+}
+
+public struct AegirResponse: Codable, Sendable {
+    public var ok: Bool
+    public var data: JSONValue?
+    public var error: String?
+
+    public init(ok: Bool, data: JSONValue? = nil, error: String? = nil) {
+        self.ok = ok
+        self.data = data
+        self.error = error
+    }
+
+    public static func success(_ data: JSONValue) -> AegirResponse {
+        AegirResponse(ok: true, data: data)
+    }
+
+    public static func failure(_ error: String) -> AegirResponse {
+        AegirResponse(ok: false, error: error)
+    }
+
+    public func encodedLine() throws -> String {
+        let data = try JSONEncoder().encode(self)
+        return String(decoding: data, as: UTF8.self) + "\n"
+    }
+
+    public static func decodeLine(_ line: String) throws -> AegirResponse {
+        try JSONDecoder().decode(AegirResponse.self, from: Data(line.utf8))
+    }
+}
+
+// MARK: - Stats payload types
+
+public struct RuleStat: Codable, Sendable {
+    public var rule: String
+    public var evaluations: Int
+    public var packets: Int
+    public var bytes: Int
+
+    public init(rule: String, evaluations: Int, packets: Int, bytes: Int) {
+        self.rule = rule; self.evaluations = evaluations
+        self.packets = packets; self.bytes = bytes
+    }
+}
+
+public struct JailStats: Codable, Sendable {
+    public var on: Bool
+    public var pfEnabled: Bool
+    public var anchorLoaded: Bool
+    public var rules: [RuleStat]
+
+    public init(on: Bool, pfEnabled: Bool, anchorLoaded: Bool, rules: [RuleStat]) {
+        self.on = on; self.pfEnabled = pfEnabled
+        self.anchorLoaded = anchorLoaded; self.rules = rules
+    }
+}
+
+public struct SplashProcess: Codable, Sendable {
+    public var pid: Int
+    public var cpuPercent: Double
+    public var memBytes: Int
+    public var etime: String
+    public var command: String
+
+    public init(pid: Int, cpuPercent: Double, memBytes: Int, etime: String, command: String) {
+        self.pid = pid; self.cpuPercent = cpuPercent; self.memBytes = memBytes
+        self.etime = etime; self.command = command
+    }
+}
+
+public struct SplashStats: Codable, Sendable {
+    public var running: Bool
+    public var engineVersion: String?
+    public var processes: [SplashProcess]
+
+    public init(running: Bool, engineVersion: String?, processes: [SplashProcess]) {
+        self.running = running; self.engineVersion = engineVersion
+        self.processes = processes
+    }
+}
+
+public struct StorageStats: Codable, Sendable {
+    public var modelsBytes: Int
+    public var cacheBytes: Int
+    public var modelCount: Int
+
+    public init(modelsBytes: Int, cacheBytes: Int, modelCount: Int) {
+        self.modelsBytes = modelsBytes; self.cacheBytes = cacheBytes
+        self.modelCount = modelCount
+    }
+}
+
+public struct UpdateStats: Codable, Sendable {
+    public var lastCheck: String?
+    public var engineCurrent: String?
+    public var engineLatest: String?
+    public var updateAvailable: Bool
+
+    public init(lastCheck: String?, engineCurrent: String?, engineLatest: String?, updateAvailable: Bool) {
+        self.lastCheck = lastCheck; self.engineCurrent = engineCurrent
+        self.engineLatest = engineLatest; self.updateAvailable = updateAvailable
+    }
+}
+
+public struct LogFileInfo: Codable, Sendable {
+    public var name: String
+    public var bytes: Int
+    public var mtime: String?
+
+    public init(name: String, bytes: Int, mtime: String?) {
+        self.name = name; self.bytes = bytes; self.mtime = mtime
+    }
+}
+
+public struct LogsStats: Codable, Sendable {
+    public var dir: String
+    public var readableWithoutSudo: Bool
+    public var files: [LogFileInfo]
+
+    public init(dir: String, readableWithoutSudo: Bool, files: [LogFileInfo]) {
+        self.dir = dir; self.readableWithoutSudo = readableWithoutSudo; self.files = files
+    }
+}
+
+public struct AegirStats: Codable, Sendable {
+    public var daemonVersion: String
+    public var uptimeSeconds: Int
+    public var jail: JailStats
+    public var splash: SplashStats
+    public var storage: StorageStats
+    public var updates: UpdateStats
+    public var logs: LogsStats
+
+    public init(daemonVersion: String, uptimeSeconds: Int, jail: JailStats,
+                splash: SplashStats, storage: StorageStats, updates: UpdateStats, logs: LogsStats) {
+        self.daemonVersion = daemonVersion; self.uptimeSeconds = uptimeSeconds
+        self.jail = jail; self.splash = splash; self.storage = storage
+        self.updates = updates; self.logs = logs
+    }
+
+    /// Wrap into a response `data` payload.
+    public func toJSONValue() throws -> JSONValue {
+        let data = try JSONEncoder().encode(self)
+        return try JSONDecoder().decode(JSONValue.self, from: data)
+    }
+}
+
+// MARK: - Daemon state (persisted in /var/db/aegir/state.json, root-only)
+
+public struct ModelRecord: Codable, Sendable {
+    public var repo: String
+    public var revision: String
+    public var sizeBytes: Int
+    public var fileCount: Int
+    public var installedAt: String
+
+    public init(repo: String, revision: String, sizeBytes: Int, fileCount: Int, installedAt: String) {
+        self.repo = repo; self.revision = revision; self.sizeBytes = sizeBytes
+        self.fileCount = fileCount; self.installedAt = installedAt
+    }
+}
+
+public struct AegirState: Codable, Sendable {
+    public var jailOn: Bool
+    public var pfEnabledByUs: Bool
+    public var engineVersion: String?
+    public var lastUpdateCheck: String?
+    public var latestKnownEngine: String?
+    public var models: [ModelRecord]
+
+    public init(jailOn: Bool = false, pfEnabledByUs: Bool = false, engineVersion: String? = nil,
+                lastUpdateCheck: String? = nil, latestKnownEngine: String? = nil,
+                models: [ModelRecord] = []) {
+        self.jailOn = jailOn; self.pfEnabledByUs = pfEnabledByUs
+        self.engineVersion = engineVersion; self.lastUpdateCheck = lastUpdateCheck
+        self.latestKnownEngine = latestKnownEngine; self.models = models
+    }
+}
+
+// MARK: - Engine manifest (root-owned pins: version -> sha256 + download URL)
+
+public struct EnginePin: Codable, Sendable {
+    public var sha256: String
+    public var url: String?
+
+    public init(sha256: String, url: String?) {
+        self.sha256 = sha256; self.url = url
+    }
+}
+
+public struct EngineManifest: Codable, Sendable {
+    public var engines: [String: EnginePin]
+
+    public init(engines: [String: EnginePin] = [:]) {
+        self.engines = engines
+    }
+}
+
+// MARK: - pf helpers
+
+public enum PFRules {
+    /// The jail rule text loaded into anchor `com.aegir.jail`.
+    /// pf is last-match-wins (no `quick`): loopback matches both rules and the
+    /// later `pass` wins; traffic on real interfaces matches only the `block`.
+    public static let jailRulesText = """
+    # Aegir jail — generated by aegird. Do not edit.
+    # \(AegirPaths.serviceUser) may talk to loopback only; everything else is dropped.
+    block out from user \(AegirPaths.serviceUser) to any
+    pass out on lo0 from user \(AegirPaths.serviceUser) to any
+
+    """
+
+    /// Parse `pfctl -a <anchor> -v -s Rules` output into per-rule counters.
+    ///
+    /// Output looks like:
+    ///   @0 block out from user _splash to any
+    ///     [ Evaluations: 12        Packets: 4         Bytes: 533         States: 0     ]
+    ///     [ Inserted: 1          States Creations: 0                                 ]
+    public static func parseRuleStats(_ pfctlOutput: String) -> [RuleStat] {
+        var result: [RuleStat] = []
+        var currentRule: String?
+        var evals = 0, packets = 0, bytes = 0
+
+        func flush() {
+            if let rule = currentRule {
+                result.append(RuleStat(rule: rule, evaluations: evals, packets: packets, bytes: bytes))
+            }
+            currentRule = nil; evals = 0; packets = 0; bytes = 0
+        }
+
+        for rawLine in pfctlOutput.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("@") {
+                flush()
+                // "@0 block out from user _splash to any" -> strip the "@N " prefix
+                if let space = line.firstIndex(of: " ") {
+                    currentRule = String(line[line.index(after: space)...])
+                }
+            } else if line.hasPrefix("[") && currentRule != nil {
+                evals += extractInt(line, key: "Evaluations:")
+                packets += extractInt(line, key: "Packets:")
+                bytes += extractInt(line, key: "Bytes:")
+            }
+        }
+        flush()
+        return result
+    }
+
+    private static func extractInt(_ line: String, key: String) -> Int {
+        guard let range = line.range(of: key) else { return 0 }
+        let rest = line[range.upperBound...].trimmingCharacters(in: .whitespaces)
+        let digits = rest.prefix { $0.isNumber }
+        return Int(digits) ?? 0
+    }
+}
+
+// MARK: - Semver
+
+public enum Semver {
+    /// Compare dotted-numeric versions ("1.4.0" vs "1.4.1"). Returns true if `a < b`.
+    /// Non-numeric suffixes are compared lexically; missing components are zero.
+    public static func lessThan(_ a: String, _ b: String) -> Bool {
+        let pa = a.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        let pb = b.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        for i in 0..<max(pa.count, pb.count) {
+            let x = i < pa.count ? pa[i] : "0"
+            let y = i < pb.count ? pb[i] : "0"
+            let nx = Int(x), ny = Int(y)
+            if let nx, let ny {
+                if nx != ny { return nx < ny }
+            } else if x != y {
+                return x < y
+            }
+        }
+        return false
+    }
+}
+
+// MARK: - Unix socket client
+
+import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
+
+public enum SocketClientError: Error, CustomStringConvertible {
+    case connectFailed(String)
+    case writeFailed(String)
+    case readFailed(String)
+    case badResponse(String)
+
+    public var description: String {
+        switch self {
+        case .connectFailed(let m): "connect failed: \(m)"
+        case .writeFailed(let m): "write failed: \(m)"
+        case .readFailed(let m): "read failed: \(m)"
+        case .badResponse(let m): "bad response: \(m)"
+        }
+    }
+}
+
+/// Minimal NDJSON-over-Unix-socket client: one request, one response, close.
+public final class SocketClient {
+    private let path: String
+    private let timeoutSeconds: TimeInterval
+
+    public init(path: String, timeoutSeconds: TimeInterval = 30) {
+        self.path = path
+        self.timeoutSeconds = timeoutSeconds
+    }
+
+    public func send(_ request: AegirRequest) throws -> AegirResponse {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw SocketClientError.connectFailed(String(cString: strerror(errno))) }
+        defer { close(fd) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(path.utf8)
+        guard pathBytes.count < 104 else { throw SocketClientError.connectFailed("socket path too long") }
+        withUnsafeMutableBytes(of: &addr.sun_path) { dst in
+            dst.baseAddress!.assumingMemoryBound(to: CChar.self).initialize(from: pathBytes.map { CChar(bitPattern: $0) }, count: pathBytes.count)
+        }
+        let addrLen = socklen_t(MemoryLayout<sa_family_t>.size + pathBytes.count + 1)
+
+        let connectRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(fd, sa, addrLen)
+            }
+        }
+        guard connectRC == 0 else {
+            throw SocketClientError.connectFailed("\(String(cString: strerror(errno))) (is aegird running? sudo launchctl kickstart -k system/com.aegir.daemon)")
+        }
+
+        var tv = timeval(tv_sec: Int(timeoutSeconds), tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        let line = try request.encodedLine()
+        let writeRC = line.withCString { ptr in
+            Darwin.write(fd, ptr, strlen(ptr))
+        }
+        guard writeRC >= 0 else { throw SocketClientError.writeFailed(String(cString: strerror(errno))) }
+
+        var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n == 0 { break }
+            guard n > 0 else { throw SocketClientError.readFailed(String(cString: strerror(errno))) }
+            buffer.append(contentsOf: chunk[0..<n])
+            if buffer.contains(0x0A) { break }
+        }
+        guard !buffer.isEmpty else { throw SocketClientError.badResponse("empty response") }
+        let responseLine = String(decoding: buffer, as: UTF8.self)
+            .split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)[0]
+        return try AegirResponse.decodeLine(String(responseLine))
+    }
+}

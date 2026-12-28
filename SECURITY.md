@@ -1,0 +1,79 @@
+# Aegir — security model
+
+## Threat model
+
+**In scope**
+
+- Splash (or a malicious model file it loads) must not exfiltrate data or phone home while the jail is on.
+- The `_splash` service account must not be able to escalate privileges, read logs, or modify the engine binary.
+- The user CLI / menu bar app must not be able to make the root daemon do anything beyond the documented commands, and only the installing user (or root) may issue mutating commands.
+- Cache, model, and log directories must not be readable by unrelated local users.
+
+**Out of scope**
+
+- Kernel exploits, physical access, compromise of the admin user's session (an admin can `sudo` anyway — that is by design).
+- Inbound connections to Splash: prevented by Splash binding loopback only (oMLX starts it on a free loopback port) plus the outbound block; pf cannot filter inbound packets by user, so loopback-only binding is the inbound control. If you run Splash in a way that binds external interfaces, add your own inbound pf rules.
+
+## How each requirement is enforced
+
+### No internet egress
+
+- Splash runs as `_splash` (hidden user, uid 200–499, shell `/usr/bin/false`, locked password).
+- pf anchor `com.aegir.jail` (declared in `/etc/pf.conf`, rules loaded dynamically):
+
+  ```
+  block out from user _splash to any
+  pass out on lo0 from user _splash to any
+  ```
+
+  pf is last-match-wins: loopback matches both rules and the later `pass` wins; everything else matches only the `block`. No state is created for blocked outbound, so return traffic never establishes either. DNS is outbound — also blocked.
+- The launcher additionally sets `HF_HUB_OFFLINE=1` and a clean environment.
+- `aegir jail test` proves it at runtime: a forked child drops to `_splash` and attempts TCP connects to `1.1.1.1:443` (must fail) and `127.0.0.1:9` (must get `ECONNREFUSED`, i.e. loopback passed pf), and diffs the pf block-rule packet counter.
+- pf on macOS is reference-counted: the daemon records whether *it* enabled pf (`pfctl -E`) and only disables it on jail-off if so (`pfctl -X`), so it never tears down someone else's pf usage.
+
+### Brokered updates
+
+- Only the root daemon performs network fetches (GitHub releases, Hugging Face). The jail applies to user `_splash`, not root.
+- Engine updates verify sha256 against `/Library/Aegir/manifest.json` — root-owned, `0644`, not writable by admin. Unpinned versions are **refused** unless `allowUnpinned` is passed, which is loudly audit-logged and records the computed hash as the new pin.
+- Model downloads verify size and LFS sha256 from the HF API before install.
+- Installs are staged in `/var/db/aegir/staging` (root-only `0700`), then moved into place; the engine `current` symlink is flipped atomically (temp symlink + `rename`).
+- Repo names are validated against path traversal (`..`, leading `/`, non-allowlisted characters).
+
+### Locked caches and models
+
+- `/var/db/aegir/cache`, `tmp`, `home`: `_splash:_splash` `0700` — only the jailed process (and root) can read them.
+- `/var/db/aegir/models`: `_splash:admin` dirs `0750` / files `0640` — the service account and admin users can read; world has nothing. This lets oMLX (running as you) list models while keeping them locked from other users.
+- `/var/db/aegir/staging`, `state.json` (`0600`), `owner`: root-only.
+
+### Logs need sudo, stats don't
+
+- Jail on → daemon `chmod 0700` on `/var/log/aegir` (root:wheel). Jail off → `0755`.
+- `aegir logs` reads the directory directly — the filesystem is the access control; on `EACCES` it tells you to use sudo.
+- `aegir stats`, `aegir status`, `aegir logs --list`, and the menu bar app use the **stats socket** (`root:admin 0660`), which serves metadata only — including log file names/sizes, never contents.
+
+### Control socket authentication
+
+- Both sockets are `root:admin 0660` (only root and admin-group users can connect at all).
+- On the control socket, every connection's peer credentials are checked with `getpeereid`. Mutating commands (`jail.set`, `jail.test`, `update.engine`, `update.model`) require peer uid == 0 or the owner uid recorded in `/var/db/aegir/owner` (root-owned). Everyone else gets `permission denied`.
+- The stats socket refuses any command that isn't `stats`/`ping`.
+- Every control command — allowed or denied — is appended to `audit.log` with timestamp, peer uid, command, and result.
+
+### The setuid launcher
+
+`aegir-splash` is the only privileged code running in the user's context. It is deliberately tiny and fail-closed:
+
+1. Caller must be root or the owner uid (read from the root-owned `owner` file, opened with `O_NOFOLLOW` and verified on the descriptor).
+2. Verifies the engine: `current` must be a root-owned symlink; the resolved binary must be root-owned, not group/other-writable, and executable.
+3. Builds the environment **from scratch** — fixed `PATH`/`HOME`/`TMPDIR`/`HF_HOME`/`HF_HUB_OFFLINE=1` etc., plus passthrough of only `SPLASH_*` and `HF_*` variables (read by Splash itself). `DYLD_*`/`LD_*` are never passed. This matters because the `exec` happens *after* the privilege drop, when dyld's setuid protections no longer apply — so the launcher itself must do the scrubbing. oMLX's `SPLASH_API_KEY` and `HF_HUB_CACHE` survive; `DYLD_INSERT_LIBRARIES` does not.
+4. Drops privileges irreversibly: `setgroups(0, NULL)` → `setgid` → `setuid`, every return value checked, post-drop verification, `_exit(1)` on any failure. `umask(077)` before exec.
+5. `execve`s the engine with the caller's argv unchanged — so process-group semantics (oMLX's watchdog, signals) are identical to running Splash directly.
+
+The binary is installed `root:wheel 4755` — only root can modify it.
+
+## Residual risks / notes
+
+- **pf `user` matching** depends on the kernel mapping sockets to credentials; `aegir jail test` exists precisely to verify this on your macOS version after install. If the test fails, the jail is not holding — treat it as broken until fixed.
+- **Admin users can sudo.** The log lockdown and socket auth keep *unprivileged* processes and non-owner admins out; a determined admin with sudo can read anything. That is inherent to macOS.
+- **The broker runs as root and performs HTTPS downloads.** Manifest pins are the supply-chain control; keep `manifest.json` root-owned and review pins when aegir itself updates.
+- **AegirBar and the CLI hold no privileges.** All mutations go through the control socket's peer-uid check.
+- Log files inside `/var/log/aegir` are created `0644 root:wheel`; the directory mode (`0700` while jailed) is the gate.

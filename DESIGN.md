@@ -1,0 +1,214 @@
+# Aegir — design
+
+A pf (packet filter) jail around the [Splash](https://github.com/incoai/splash) inference engine on macOS, with brokered updates, a stats socket, and locked-down logs and caches.
+
+Named for Ægir, the Norse jötunn of the sea who brewed ale for the gods — and kept them in his hall.
+
+## Goals
+
+1. **No network egress from Splash.** When the jail is on, the Splash process cannot send any data to the internet. Loopback only.
+2. **Brokered updates.** Models and the engine version are updated by a root daemon on the user's behalf; the jailed process never touches the network, not even for updates.
+3. **Locked caches and models.** Cache and model directories are owned by the jailed service account, mode `0700` — unreadable by anyone else without sudo.
+4. **Logs need sudo, stats don't.** When the jail is on, `/var/log/aegir` is `0700 root:wheel`. The stats Unix socket stays readable by admin users either way.
+5. **Jail on/off.** A single command toggles the pf anchor; state persists across reboots.
+6. **Auditable.** Small components, a minimal setuid launcher (~150 lines of C), everything else in Swift.
+
+## Threat model (summary — see SECURITY.md)
+
+- Splash (or a malicious model file it loads) must not exfiltrate data or phone home.
+- The jailed user `_splash` must not be able to escalate, read logs, or modify the engine binary.
+- The user CLI must not be able to make the root daemon do anything beyond the documented commands, and only the installing user (or root) may issue mutating commands.
+- Out of scope: kernel exploits, physical access, other users on the machine attacking the admin user's session.
+
+## Components
+
+```
+┌──────────┐   NDJSON/Unix   ┌────────────────────────────────┐
+│  aegir   │ ───────────────▶│ aegird (root, launchd)         │
+│  (CLI)   │◀─────────────── │  • owns pf anchor com.aegir.jail│
+└──────────┘   stats.sock    │  • stats.sock  (root:admin 0660)│
+     │        control.sock   │  • control.sock(root:admin 0660)│
+     │        (mutations)    │    + getpeereid uid check       │
+     │                       │  • update broker (engine/models) │
+     │                       │  • log permission management     │
+     │                       └──────────────────────────────────┘
+     │                                        │ spawns / verifies
+     ▼                                        ▼
+┌──────────────────────────────────┐   ┌──────────────────────┐
+│ aegir-splash (setuid root, C)    │   │ pf anchor            │
+│  • caller must be owner uid/root │   │ com.aegir.jail:      │
+│  • verifies engine binary perms  │   │  block out from user │
+│  • drops to _splash (clear groups)│   │    _splash to any    │
+│  • clean env + allowlist passthrough│  │  pass out on lo0 ... │
+│  • execs engines/splash/current  │   └──────────────────────┘
+└──────────────────────────────────┘
+```
+
+- **`aegir`** — user CLI. Talks to the daemon over the two Unix sockets. `logs` reads the log directory directly (permissions enforce sudo).
+- **`aegird`** — root launchd daemon (`com.aegir.daemon`). Owns pf, both sockets, the update broker, and log permissions.
+- **`aegir-splash`** — setuid-root C launcher. The *only* privileged code that runs in the user's context. Verifies the caller, verifies the engine binary, drops privileges irreversibly to `_splash`, scrubs the environment, and execs the real `splash`. Point oMLX's external-engine launcher path at it.
+- **pf anchor `com.aegir.jail`** — declared in `/etc/pf.conf` (install adds one line between markers), rules loaded dynamically with `pfctl -a com.aegir.jail -f …`.
+
+## The `_splash` service account
+
+Created at install time via `dscl`: hidden (uid in 200–499), shell `/usr/bin/false`, locked password, home `/var/db/aegir/home`, primary group `_splash`. Splash runs as this user, which is what makes pf's `user` keyword able to identify its traffic — pf filters by user/interface/port, not by process name.
+
+## Filesystem layout
+
+```
+/Library/Aegir/                        root:wheel 0755
+├── bin/aegir                          root:wheel 0755
+├── bin/aegird                         root:wheel 0755
+├── bin/aegir-splash                   root:wheel 4755  (setuid launcher)
+├── manifest.json                      root:wheel 0644  (engine version → sha256 + URL pins)
+└── engines/splash/
+    ├── <version>/splash               root:wheel 0755
+    └── current -> <version>           root-owned symlink (flipped atomically on update)
+
+/var/db/aegir/                         root:wheel 0755
+├── owner                              root:wheel 0644  (uid of installing user)
+├── config.json                        root:wheel 0644
+├── state.json                         root:wheel 0600  (jailOn, pfEnabledByUs, engine version, models)
+├── pf/jail.rules                      root:wheel 0644  (generated)
+├── staging/                           root:wheel 0700  (broker downloads, verified before install)
+├── models/                            _splash:admin 0750 (dirs) / 0640 (files) — service + admin read, no world
+├── cache/                             _splash:_splash 0700  (Splash's runtime HF/SSD cache — fully locked)
+├── tmp/                               _splash:_splash 0700
+└── home/                              _splash:_splash 0700
+
+/var/log/aegir/                        root:wheel 0700 when jail ON, 0755 when OFF
+├── aegird.log
+├── audit.log                          (every control command + peer uid)
+└── broker.log
+
+/var/run/aegir/                        root:wheel 0755 (recreated by daemon at boot)
+├── stats.sock                         root:admin 0660
+└── control.sock                       root:admin 0660
+
+/Library/LaunchDaemons/com.aegir.daemon.plist
+/etc/pf.conf                           + `anchor "com.aegir.jail"` between # BEGIN/END AEGIR markers
+```
+
+## pf rules
+
+`/var/db/aegir/pf/jail.rules` (generated by the daemon, loaded into anchor `com.aegir.jail`):
+
+```
+# Aegir jail — generated by aegird. Do not edit.
+block out from user _splash to any
+pass out on lo0 from user _splash to any
+```
+
+pf uses last-match-wins (no `quick`): loopback traffic matches both rules and the later `pass` wins; traffic on any real interface matches only the `block`. Outbound block means no state is created, so unsolicited inbound never establishes either. Splash additionally binds loopback only (oMLX starts it on a free loopback port) and runs with `HF_HUB_OFFLINE=1`.
+
+Jail on: `pfctl -E` (reference-counted on macOS; daemon records whether *it* enabled pf) + load anchor + `chmod 0700 /var/log/aegir`.
+Jail off: flush anchor (`pfctl -a com.aegir.jail -F all`) + `pfctl -X` only if the daemon enabled pf + `chmod 0755 /var/log/aegir`.
+
+## Socket protocol
+
+NDJSON over Unix domain sockets. One request per connection, one response, then close.
+
+Request (single line):
+```json
+{"cmd":"jail.set","on":true}
+{"cmd":"update.model","repo":"mlx-community/Qwen3.8-27B-4bit","revision":"main"}
+{"cmd":"update.engine","version":"1.4.1","allowUnpinned":false}
+{"cmd":"stats"}
+{"cmd":"jail.test"}
+{"cmd":"update.check"}
+{"cmd":"models.list"}
+{"cmd":"ping"}
+```
+All fields optional except `cmd`. Unknown/extra fields are ignored.
+
+Response (single line):
+```json
+{"ok":true,"data":{...}}
+{"ok":false,"error":"permission denied: peer uid 501 is not the owner"}
+```
+
+- **stats.sock** — accepts only `stats` and `ping`. No per-request auth (socket is `root:admin 0660`; stats are non-sensitive metadata).
+- **control.sock** — accepts all commands. Mutating commands (`jail.set`, `jail.test`, `update.*`) require the peer uid (via `getpeereid`) to be 0 or the owner uid recorded in `/var/db/aegir/owner`. Read-only commands (`stats`, `models.list`, `update.check`, `ping`) are allowed for any admin-group peer.
+
+## Stats payload
+
+```json
+{
+  "daemonVersion": "0.1.0",
+  "uptimeSeconds": 1234,
+  "jail": {
+    "on": true,
+    "pfEnabled": true,
+    "anchorLoaded": true,
+    "rules": [{"rule":"block out from user _splash to any","evaluations":10,"packets":4,"bytes":533}]
+  },
+  "splash": {
+    "running": true,
+    "engineVersion": "1.4.0",
+    "processes": [{"pid":123,"cpuPercent":95.2,"memBytes":18000000000,"etime":"04:12","command":"splash serve …"}]
+  },
+  "storage": {"modelsBytes": 0, "cacheBytes": 0, "modelCount": 0},
+  "updates": {"lastCheck": null, "engineCurrent": "1.4.0", "engineLatest": "1.4.1", "updateAvailable": true},
+  "logs": {"dir": "/var/log/aegir", "readableWithoutSudo": false, "files": [{"name":"aegird.log","bytes":1024,"mtime":"…"}]}
+}
+```
+
+Rule counters come from `pfctl -a com.aegir.jail -v -s Rules` — they are the proof the jail is working (blocked packet counts).
+
+## Update broker
+
+- **Engine**: `update.check` queries `https://api.github.com/repos/incoai/splash/releases/latest`. `update.engine` downloads the release asset to `/var/db/aegir/staging`, verifies sha256 against the root-owned `manifest.json` pin (refuses unpinned versions unless `allowUnpinned`, which is audit-logged), extracts, installs to `/Library/Aegir/engines/splash/<version>/` (root:wheel, 0755), and flips the `current` symlink atomically (temp symlink + rename). The launcher execs through `current`, so the next start uses the new engine; running processes are unaffected.
+- **Models**: `update.model` lists files via the Hugging Face API (`/api/models/{repo}/tree/{revision}?recursive=true`), downloads each to staging, verifies size and sha256 (from the API's LFS metadata) when present, then `chown -R _splash:admin`, sets dirs `0750` / files `0640`, and moves into `/var/db/aegir/models/{repo}/`. Records the revision in `state.json`.
+- The broker runs as root, which the jail does not restrict — the jail applies only to user `_splash`. All broker activity goes to `broker.log` and `audit.log`.
+
+## Launcher environment
+
+The launcher builds the environment from scratch (never inherits the caller's wholesale): fixed `PATH`, `HOME=/var/db/aegir/home`, `TMPDIR=/var/db/aegir/tmp`, `HF_HOME=/var/db/aegir/cache`, `HF_HUB_OFFLINE=1`, `LANG=C`, `USER`/`LOGNAME`=`_splash`; `umask(077)` is set before exec. It then copies through **only** caller variables matching `SPLASH_*` or `HF_*` that it did not already set — these are read by Splash itself, never by the dynamic loader (`DYLD_*`/`LD_*` are never passed; this matters because the exec happens *after* the privilege drop, so dyld's setuid protections no longer apply). This preserves oMLX's `SPLASH_API_KEY`, `HF_HUB_CACHE` and `HF_HUB_OFFLINE` while blocking `DYLD_INSERT_LIBRARIES`-style attacks. Caller-provided `HF_HUB_CACHE` wins over the default so oMLX's snapshot-symlink mechanism keeps working; the model files it points at should live in `/var/db/aegir/models` (readable by the admin group) for the locked setup.
+
+Before exec the launcher verifies: the `current` symlink and the resolved binary are owned by root and not group/other-writable.
+
+## Install / uninstall
+
+`sudo ./Scripts/install.sh` — builds (or takes prebuilt binaries), creates the `_splash` user/group, the directory tree, imports an existing `splash` from `/opt/homebrew/bin` into the engine store (recording its sha256 in the manifest), adds the pf anchor line to `/etc/pf.conf`, installs the launchd plist, bootstraps the daemon, and optionally turns the jail on.
+
+`sudo ./Scripts/uninstall.sh` — reverses everything (with `--keep-models` to preserve the model store).
+
+## oMLX integration
+
+oMLX → Settings → Integrations → External engines → launcher path: `/Library/Aegir/bin/aegir-splash`. oMLX then starts Splash through the jail exactly as it would start it directly: same argv, same env contract (`SPLASH_API_KEY`, `HF_HUB_CACHE`, `HF_HUB_OFFLINE`), same process-group lifecycle (the launcher execs, so signals and the watchdog behave identically). Set oMLX's model base path / HF cache to `/var/db/aegir/models` and `/var/db/aegir/cache` so everything lives inside the locked dirs.
+
+## AegirBar — menu bar app
+
+`AegirBar` is a Swift/AppKit menu bar extra (activation policy `.accessory`, no Dock icon) that talks to the same sockets as the CLI:
+
+- **Status item icon** reflects jail state: locked shield when the jail is on, open shield when off, warning triangle when the daemon is unreachable. Tooltip shows a one-line summary.
+- **Polls the stats socket** every 5 seconds for jail state, pf rule counters, and Splash process status.
+- **Menu**: jail status + blocked-packet counter, Splash status (running, engine version, process count, memory), `Turn Jail On/Off` (control socket `jail.set`), `Run Jail Test`, `Check for Updates`, a live **Stats window** (auto-refreshing full stats), `Open Logs` (reveals `/var/log/aegir` in Finder; contents still need sudo while jailed), and Quit.
+- Runs as the regular user — no privileges of its own; all mutations go through the control socket's peer-uid check.
+
+## Project layout
+
+```
+Package.swift
+DESIGN.md  README.md  SECURITY.md
+Sources/
+├── AegirCore/     shared: protocol types, paths, pf rule text + pfctl output parser, semver, socket client
+├── aegird/        root daemon
+├── aegir/         user CLI
+└── AegirBar/      menu bar app (AppKit, NSStatusItem)
+Launcher/
+└── aegir-splash.c setuid launcher (built by Scripts/build-launcher.sh, not part of the Swift package)
+Resources/
+├── com.aegir.daemon.plist
+├── com.aegir.bar.plist        (LaunchAgent for AegirBar, optional autostart)
+└── pf.conf.snippet
+Scripts/
+├── install.sh
+├── uninstall.sh
+└── build-launcher.sh
+Tests/AegirCoreTests/
+```
+
+## Version
+
+`aegir`/`aegird` report `0.1.0` (defined once in AegirCore as `AegirVersion`).
