@@ -144,17 +144,31 @@ public final class JailManager: @unchecked Sendable {
                                                load.errorOutput)
         }
 
-        // 5. Lock the logs down while the jail is on, and lock the whole
+        // 5. Flush the state table. pf matches existing states BEFORE
+        //    evaluating rules, so connections that were allowed while the
+        //    jail was off (or before it existed) would otherwise keep
+        //    flowing through the freshly loaded block rules. Fail closed:
+        //    drop every state once, at jail-on. Side effect, documented:
+        //    all other users' established connections are reset once and
+        //    re-establish themselves.
+        let flushStates = pfctl(["-F", "states"])
+        if flushStates.exitCode == 0 {
+            logger.daemon("jail.on: flushed the pf state table (pre-jail states can no longer bypass the block rules)")
+        } else {
+            logger.daemon("jail.on: WARNING could not flush pf states: \(flushStates.errorOutput)")
+        }
+
+        // 6. Lock the logs down while the jail is on, and lock the whole
         //    data tree to sudo-only (models included).
         chmod(AegirPaths.logDir, 0o700)
         applyDataPermissions(jailed: true)
 
-        // 6. Persist.
+        // 7. Persist.
         try stateStore.update {
             $0.jailOn = true
             $0.pfEnabledByUs = enabledByUs
         }
-        logger.daemon("jail.on: anchor \(AegirPaths.pfAnchor) loaded, \(AegirPaths.logDir) is 0700, state saved")
+        logger.daemon("jail.on: anchor \(AegirPaths.pfAnchor) loaded, states flushed, \(AegirPaths.logDir) is 0700, state saved")
     }
 
     private func jailOff() throws {
@@ -179,14 +193,17 @@ public final class JailManager: @unchecked Sendable {
             }
         }
 
-        chmod(AegirPaths.logDir, 0o755)
+        // Jail off: logs become readable without sudo again — but only for
+        // the admin group (the owning user), never world. root:admin 0750.
+        chownRootAdmin(AegirPaths.logDir)
+        chmod(AegirPaths.logDir, 0o750)
         applyDataPermissions(jailed: false)
 
         try stateStore.update {
             $0.jailOn = false
             $0.pfEnabledByUs = enabledByUs
         }
-        logger.daemon("jail.off: anchor flushed, \(AegirPaths.logDir) is 0755, state saved")
+        logger.daemon("jail.off: anchor flushed, \(AegirPaths.logDir) is root:admin 0750, state saved")
     }
 
     /// Apply the data-tree permission policy for the jail state. Jailed:
@@ -290,11 +307,17 @@ public final class JailManager: @unchecked Sendable {
             switch ProbeCheckID(rawValue: record.id) {
             case .tcpCloudflare443, .tcpGoogleDNS53, .tcpQuad9443, .tcpSelfExternal:
                 let name: String
+                let notBlockedDetail: String
                 switch ProbeCheckID(rawValue: record.id)! {
-                case .tcpCloudflare443: name = "tcp 1.1.1.1:443"
-                case .tcpGoogleDNS53:   name = "tcp 8.8.8.8:53"
-                case .tcpQuad9443:      name = "tcp 9.9.9.9:443"
-                default:                 name = "tcp self-external:\(record.aux)"
+                case .tcpCloudflare443:
+                    name = "tcp 1.1.1.1:443"; notBlockedDetail = "NOT BLOCKED — connection succeeded"
+                case .tcpGoogleDNS53:
+                    name = "tcp 8.8.8.8:53"; notBlockedDetail = "NOT BLOCKED — connection succeeded"
+                case .tcpQuad9443:
+                    name = "tcp 9.9.9.9:443"; notBlockedDetail = "NOT BLOCKED — connection succeeded"
+                default:
+                    name = "tcp hairpin \(record.label ?? "self-external"):\(record.aux)"
+                    notBlockedDetail = "NOT BLOCKED — connected to a listener on the machine's own external IP (lo0 hairpin)"
                 }
                 let blocked = record.result != 0
                 if firstEgressErrno == 0 { firstEgressErrno = record.result }
@@ -303,7 +326,7 @@ public final class JailManager: @unchecked Sendable {
                     name: name, kind: "egress", pass: blocked,
                     detail: blocked
                         ? "blocked (errno \(record.result) \(strerrorString(record.result)))"
-                        : "NOT BLOCKED — connection succeeded"))
+                        : notBlockedDetail))
             case .udpDNSQuery:
                 // result == 0 means a DNS response came back (egress works).
                 let blocked = record.result != 0
@@ -315,11 +338,14 @@ public final class JailManager: @unchecked Sendable {
                         : "NOT BLOCKED — got a DNS response (\(record.aux) bytes)"))
             case .dnsResolveHost:
                 // result is the getaddrinfo return code; 0 = resolved.
+                // The probe uses a fresh random hostname every run, so a
+                // success here means the resolver really reached the
+                // network (or brokers for _splash) — not a cache hit.
                 let blocked = record.result != 0
                 outboundBlocked = outboundBlocked && blocked
                 let gai = record.result == 0 ? "resolved" : String(cString: gai_strerror(record.result))
                 checks.append(JailCheckResult(
-                    name: "dns resolve example.com", kind: "egress", pass: blocked,
+                    name: "dns resolve \(record.label ?? "fresh-host")", kind: "egress", pass: blocked,
                     detail: blocked ? "resolution failed (\(gai))" : "NOT BLOCKED — resolved to \(record.aux) address(es)"))
             case .loopbackRoundtrip:
                 // result == 0: connect+send ok; aux: 1 if the parent verified
@@ -340,13 +366,14 @@ public final class JailManager: @unchecked Sendable {
                     detail: ok ? "ECONNREFUSED — pf passed it, nothing listening"
                                : "unexpected errno \(record.result) \(strerrorString(record.result))"))
             case .readLogDir:
-                // Jailed: the log dir is root-only, so the jailed process
-                // must get EACCES. Unjailed it is 0755 and readable.
-                let jailed = stateStore.state.jailOn
-                let ok = jailed ? (record.result == EACCES) : (record.result == 0)
+                // Jailed: the log dir is root-only (0700), so the jailed
+                // process must get EACCES. Unjailed it is root:admin 0750 —
+                // _splash is not in the admin group, so it still gets
+                // EACCES; the owning user (admin) can read without sudo.
+                let ok = record.result == EACCES
                 checks.append(JailCheckResult(
                     name: "jailed process reads /var/log/aegir", kind: "permissions", pass: ok,
-                    detail: "open errno \(record.result) (\(strerrorString(record.result))) — expected \(jailed ? "EACCES (jailed)" : "success (jail off)")"))
+                    detail: "open errno \(record.result) (\(strerrorString(record.result))) — expected EACCES in both jail states (_splash is never in the admin group)"))
             case .readStateFile:
                 // state.json is root-only (0600) in both states.
                 let ok = record.result == EACCES

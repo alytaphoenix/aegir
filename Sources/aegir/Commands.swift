@@ -332,8 +332,13 @@ enum Commands {
         }
         let outboundBlocked = result.outboundBlocked ?? false
         let loopbackAllowed = result.loopbackAllowed ?? false
-        print("outbound blocked: \(FormatUtils.upperYesNo(outboundBlocked))\(errnoSuffix(result.outboundErrno))")
-        print("loopback allowed: \(FormatUtils.upperYesNo(loopbackAllowed))\(errnoSuffix(result.loopbackErrno))")
+        // With the matrix printed above, the per-check lines carry the
+        // errnos; bare errno suffixes here were misleading (e.g. "NO
+        // (errno 60)" when DNS resolved but TCP timed out). Keep them
+        // only for the legacy no-matrix fallback.
+        let suffix: (Int?) -> String = (result.checks?.isEmpty == false) ? { _ in "" } : errnoSuffix
+        print("outbound blocked: \(FormatUtils.upperYesNo(outboundBlocked))\(suffix(result.outboundErrno))")
+        print("loopback allowed: \(FormatUtils.upperYesNo(loopbackAllowed))\(suffix(result.loopbackErrno))")
         if let delta = result.pfBlockCounterDelta {
             print("pf block counter delta: \(delta)")
         }

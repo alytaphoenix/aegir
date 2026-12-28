@@ -48,6 +48,15 @@ public func chownRootWheel(_ path: String) {
     chown(path, pw.pointee.pw_uid, gr.pointee.gr_gid)
 }
 
+/// chown a path to root:admin (no-op if the user/group lookup fails).
+/// Used for the log directory while the jail is OFF: members of the
+/// admin group (the owning user) can read logs without sudo, world
+/// gets nothing.
+public func chownRootAdmin(_ path: String) {
+    guard let pw = getpwnam("root"), let gr = getgrnam("admin") else { return }
+    chown(path, pw.pointee.pw_uid, gr.pointee.gr_gid)
+}
+
 // MARK: - Process running
 
 public struct ProcessResult {

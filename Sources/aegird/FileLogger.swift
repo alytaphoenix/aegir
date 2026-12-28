@@ -64,8 +64,11 @@ public final class FileLogger: @unchecked Sendable {
         let fm = FileManager.default
         guard !fm.fileExists(atPath: AegirPaths.logDir) else { return }
         try? fm.createDirectory(atPath: AegirPaths.logDir, withIntermediateDirectories: true)
-        chmod(AegirPaths.logDir, 0o755)
-        chownRootWheel(AegirPaths.logDir)
+        // root:admin 0750 — the owning user (admin group) reads logs
+        // without sudo while the jail is off; world gets nothing.
+        // jailOn/jailOff tighten/loosen this as the jail toggles.
+        chmod(AegirPaths.logDir, 0o750)
+        chownRootAdmin(AegirPaths.logDir)
     }
 
     // Must be called on `queue`.

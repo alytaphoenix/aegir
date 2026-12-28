@@ -153,7 +153,8 @@ install -d -o root -g wheel -m 0755 "$DB" "$DB/pf"
 install -d -o root -g wheel -m 0700 "$DB/staging"
 install -d -o _splash -g admin -m 0750 "$DB/models"
 install -d -o _splash -g _splash -m 0700 "$DB/cache" "$DB/cache/ssd" "$DB/tmp" "$DB/home"
-install -d -o root -g wheel -m 0755 "$LOGDIR" "$RUNDIR"
+install -d -o root -g admin -m 0750 "$LOGDIR"
+install -d -o root -g wheel -m 0755 "$RUNDIR"
 
 # --- state files ---------------------------------------------------------
 

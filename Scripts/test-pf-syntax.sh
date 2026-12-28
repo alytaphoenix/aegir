@@ -45,6 +45,14 @@ RULES+=('block out proto { tcp, udp } all')
 NAMES+=("sanity: interface-only pass")
 RULES+=('pass out on lo0 all')
 
+NAMES+=("NEW shipped rules: address-qualified loopback pass")
+RULES+=('block out proto tcp all user _splash
+block out proto udp all user _splash
+pass out on lo0 proto tcp from 127.0.0.0/8 to 127.0.0.0/8 user _splash
+pass out on lo0 proto udp from 127.0.0.0/8 to 127.0.0.0/8 user _splash
+pass out on lo0 proto tcp from ::1 to ::1 user _splash
+pass out on lo0 proto udp from ::1 to ::1 user _splash')
+
 pass=0 fail=0
 for i in "${!NAMES[@]}"; do
     f="$TMP/rules-$i.conf"

@@ -124,14 +124,46 @@ final class ProtocolTests: XCTestCase {
 final class PFRulesTests: XCTestCase {
     func testJailRulesTextContent() {
         let text = PFRules.jailRulesText
-        XCTAssertTrue(text.contains("block out proto { tcp, udp } all user _splash"))
-        XCTAssertTrue(text.contains("pass out on lo0 proto { tcp, udp } all user _splash"))
+        XCTAssertTrue(text.contains("block out proto tcp all user _splash"))
+        XCTAssertTrue(text.contains("block out proto udp all user _splash"))
+        // Loopback passes must be address-qualified: an unqualified
+        // "pass out on lo0" would let hairpin traffic to the machine's
+        // own external IPs through (own-IP traffic routes via lo0).
+        XCTAssertTrue(text.contains("pass out on lo0 proto tcp from 127.0.0.0/8 to 127.0.0.0/8 user _splash"))
+        XCTAssertTrue(text.contains("pass out on lo0 proto udp from 127.0.0.0/8 to 127.0.0.0/8 user _splash"))
+        XCTAssertTrue(text.contains("pass out on lo0 proto tcp from ::1 to ::1 user _splash"))
+        XCTAssertTrue(text.contains("pass out on lo0 proto udp from ::1 to ::1 user _splash"))
+        XCTAssertFalse(text.contains("pass out on lo0 proto { tcp, udp } all"))
         // block must come before pass (last-match-wins semantics)
-        let blockIdx = text.range(of: "block out")!.lowerBound
-        let passIdx = text.range(of: "pass out on lo0")!.lowerBound
+        let blockIdx = text.range(of: "block out proto tcp all user _splash")!.lowerBound
+        let passIdx = text.range(of: "pass out on lo0 proto tcp from 127.0.0.0/8")!.lowerBound
         XCTAssertLessThan(blockIdx, passIdx)
         // pf's lexer is byte-oriented: keep the generated file pure ASCII.
         XCTAssertTrue(text.unicodeScalars.allSatisfy { $0.isASCII })
+    }
+
+    func testProbeCheckRecordLabelRoundTrip() throws {
+        let record = ProbeCheckRecord(id: 6, result: 0, aux: 1, label: "aegir-abc123.localtest.me")
+        let data = try JSONEncoder().encode(record)
+        let decoded = try JSONDecoder().decode(ProbeCheckRecord.self, from: data)
+        XCTAssertEqual(decoded.id, 6)
+        XCTAssertEqual(decoded.result, 0)
+        XCTAssertEqual(decoded.aux, 1)
+        XCTAssertEqual(decoded.label, "aegir-abc123.localtest.me")
+        // Records without a label (older probes) still decode.
+        let legacy = try JSONDecoder().decode(ProbeCheckRecord.self,
+                                              from: Data(#"{"id":1,"result":60,"aux":0}"#.utf8))
+        XCTAssertNil(legacy.label)
+    }
+
+    func testMakeListenerOnLoopback() throws {
+        guard let (fd, port) = ProbeChecks.makeListener(ip: "127.0.0.1") else {
+            return XCTFail("makeListener(127.0.0.1) failed")
+        }
+        defer { close(fd) }
+        XCTAssertGreaterThan(port, 0)
+        // Connecting to it must succeed (loopback positive control).
+        XCTAssertEqual(ProbeChecks.connectErrno(ip: "127.0.0.1", port: port, timeout: 2.0), 0)
     }
 
     func testParseRuleStats() {

@@ -34,23 +34,38 @@ enum Probe {
         }
 
         var records: [ProbeCheckRecord] = []
-        func record(_ id: ProbeCheckID, _ result: Int32, _ aux: Int32 = 0) {
-            records.append(ProbeCheckRecord(id: id.rawValue, result: result, aux: aux))
+        func record(_ id: ProbeCheckID, _ result: Int32, _ aux: Int32 = 0, label: String? = nil) {
+            records.append(ProbeCheckRecord(id: id.rawValue, result: result, aux: aux, label: label))
         }
 
         // Egress matrix — every one of these must FAIL under the jail.
         record(.tcpCloudflare443, ProbeChecks.connectErrno(ip: "1.1.1.1", port: 443, timeout: 4.0))
         record(.tcpGoogleDNS53, ProbeChecks.connectErrno(ip: "8.8.8.8", port: 53, timeout: 4.0))
         record(.tcpQuad9443, ProbeChecks.connectErrno(ip: "9.9.9.9", port: 443, timeout: 4.0))
-        if let selfIP = ProbeChecks.primaryExternalIPv4() {
-            // Hairpin: even the machine's own external IP must be
-            // unreachable — only loopback may work.
-            record(.tcpSelfExternal, ProbeChecks.connectErrno(ip: selfIP, port: 80, timeout: 4.0), 80)
+        if let selfIP = ProbeChecks.primaryExternalIPv4(),
+           let (hairpinFD, hairpinPort) = ProbeChecks.makeListener(ip: selfIP) {
+            // Hairpin: bind a real listener on the machine's own external
+            // IP, then connect to it. Own-IP traffic hairpins through lo0,
+            // so an unqualified "pass out on lo0" rule would let this
+            // through — under the jail it must be dropped (timeout), not
+            // refused and not connected.
+            defer { Darwin.close(hairpinFD) }
+            record(.tcpSelfExternal,
+                   ProbeChecks.connectErrno(ip: selfIP, port: hairpinPort, timeout: 4.0),
+                   Int32(hairpinPort),
+                   label: selfIP)
         }
         let (udpResult, udpBytes) = ProbeChecks.udpExchange(ip: "8.8.8.8", port: 53, timeout: 4.0)
         record(.udpDNSQuery, udpResult, udpBytes)
-        let (dnsRC, dnsCount) = ProbeChecks.dnsResolve(host: "example.com")
-        record(.dnsResolveHost, dnsRC, dnsCount)
+        // Fresh, never-cached hostname: a fixed name like example.com can
+        // resolve from the system resolver cache even when the network is
+        // fully blocked, which would mask a real DNS egress channel.
+        // localtest.me is a public wildcard that resolves any label to
+        // 127.0.0.1; the jail-off negative control proves it works through
+        // the machine's resolver.
+        let freshHost = "aegir-\(AegirUtil.randomHex(bytes: 6)).localtest.me"
+        let (dnsRC, dnsCount) = ProbeChecks.dnsResolve(host: freshHost)
+        record(.dnsResolveHost, dnsRC, dnsCount, label: freshHost)
 
         // Loopback positive controls — these must SUCCEED under the jail.
         record(.loopbackRoundtrip, ProbeChecks.loopbackSendPing(port: lbPort, timeout: 4.0))
