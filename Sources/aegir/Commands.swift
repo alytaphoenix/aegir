@@ -85,6 +85,13 @@ private struct JailStatePayload: Decodable {
     var rules: [RuleStat]?
 }
 
+private struct JailCheckPayload: Decodable {
+    var name: String?
+    var kind: String?
+    var pass: Bool?
+    var detail: String?
+}
+
 private struct JailTestPayload: Decodable {
     var outboundBlocked: Bool?
     var outboundErrno: Int?
@@ -92,6 +99,7 @@ private struct JailTestPayload: Decodable {
     var loopbackErrno: Int?
     var pfBlockCounterDelta: Int?
     var pass: Bool?
+    var checks: [JailCheckPayload]?
 }
 
 private struct UpdateCheckPayload: Decodable {
@@ -309,6 +317,15 @@ enum Commands {
         guard let result = try? decodePayload(JailTestPayload.self, from: data) else {
             printRawJSON(data)
             return
+        }
+        // Print the enforcement matrix when present (newer daemons), else
+        // fall back to the legacy summary fields.
+        if let checks = result.checks, !checks.isEmpty {
+            print("jail enforcement matrix:")
+            for check in checks {
+                let mark = (check.pass ?? false) ? "PASS" : "FAIL"
+                print("  [\(mark)] \(check.kind ?? "?"): \(check.name ?? "?") — \(check.detail ?? "")")
+            }
         }
         let outboundBlocked = result.outboundBlocked ?? false
         let loopbackAllowed = result.loopbackAllowed ?? false

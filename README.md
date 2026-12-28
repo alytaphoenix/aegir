@@ -44,7 +44,7 @@ aegir status              # jail state, pf counters, splash processes, storage, 
 aegir stats               # full JSON stats (no sudo needed)
 aegir jail on             # enable the jail (pf anchor + log lockdown)
 aegir jail off            # disable it
-aegir jail test           # probe: can _splash reach the internet? (must fail) and loopback? (must work)
+aegir jail test           # enforcement matrix: every egress vector must be blocked (TCP/UDP/DNS/hairpin), loopback must work
 aegir logs                # needs sudo while the jail is on
 aegir logs --list         # log file metadata without sudo (via the stats socket)
 aegir update check        # engine + model update status

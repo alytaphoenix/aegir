@@ -51,6 +51,88 @@ public enum AegirPaths {
     public static let engineBinary = "\(currentEngineSymlink)/splash"
 }
 
+// MARK: - Jail probe wire format
+
+/// Header written by the jail.test probe child before its check records.
+public struct ProbeHeader: Sendable {
+    public var status: Int32   // 0 = ok; 1...4 = setup stage that failed
+    public var count: Int32    // number of ProbeCheckRecord entries that follow
+    public init(status: Int32, count: Int32) {
+        self.status = status; self.count = count
+    }
+}
+
+/// One probe check result (per-check semantics defined in JailManager).
+public struct ProbeCheckRecord: Sendable {
+    public var id: Int32
+    public var result: Int32
+    public var aux: Int32
+    public init(id: Int32, result: Int32, aux: Int32) {
+        self.id = id; self.result = result; self.aux = aux
+    }
+}
+
+public enum ProbeWireError: Error, CustomStringConvertible {
+    case truncated(String)
+    case malformed(String)
+    public var description: String {
+        switch self {
+        case .truncated(let what): "truncated probe payload: \(what)"
+        case .malformed(let what): "malformed probe payload: \(what)"
+        }
+    }
+}
+
+/// Serialization for the jail.test probe pipe protocol: a fixed-size header
+/// followed by fixed-size check records (raw memory layout; both sides are
+/// the same binary family on the same machine).
+public enum ProbeWire {
+    public static let headerSize = MemoryLayout<ProbeHeader>.size
+    public static let recordSize = MemoryLayout<ProbeCheckRecord>.size
+    public static let maxRecords = 64
+
+    public static func serialize(header: ProbeHeader, records: [ProbeCheckRecord]) -> Data {
+        var data = Data()
+        var h = header
+        withUnsafeBytes(of: &h) { data.append(contentsOf: $0) }
+        for var r in records {
+            withUnsafeBytes(of: &r) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    public static func parse(_ data: Data) throws -> (header: ProbeHeader, records: [ProbeCheckRecord]) {
+        guard data.count >= headerSize else {
+            throw ProbeWireError.truncated("header (have \(data.count) bytes)")
+        }
+        var header = ProbeHeader(status: -1, count: 0)
+        _ = data.withUnsafeBytes { src in
+            withUnsafeMutableBytes(of: &header) { dst in
+                memcpy(dst.baseAddress!, src.baseAddress!, headerSize)
+            }
+        }
+        guard header.count >= 0, header.count < maxRecords else {
+            throw ProbeWireError.malformed("record count \(header.count)")
+        }
+        let expected = headerSize + Int(header.count) * recordSize
+        guard data.count >= expected else {
+            throw ProbeWireError.truncated("records (have \(data.count) bytes, need \(expected))")
+        }
+        var records: [ProbeCheckRecord] = []
+        for i in 0..<Int(header.count) {
+            var rec = ProbeCheckRecord(id: 0, result: 0, aux: 0)
+            let offset = headerSize + i * recordSize
+            _ = data.withUnsafeBytes { src in
+                withUnsafeMutableBytes(of: &rec) { dst in
+                    memcpy(dst.baseAddress!, src.baseAddress!.advanced(by: offset), recordSize)
+                }
+            }
+            records.append(rec)
+        }
+        return (header, records)
+    }
+}
+
 // MARK: - Shared utilities
 
 public enum AegirUtil {

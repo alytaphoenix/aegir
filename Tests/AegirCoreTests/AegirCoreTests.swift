@@ -252,6 +252,55 @@ final class DraftModelsTests: XCTestCase {
     }
 }
 
+final class ProbeWireTests: XCTestCase {
+    func testRoundTrip() throws {
+        let records = [
+            ProbeCheckRecord(id: 1, result: 60, aux: 0),
+            ProbeCheckRecord(id: 5, result: 0, aux: 29),
+            ProbeCheckRecord(id: 7, result: 0, aux: 1),
+        ]
+        let data = ProbeWire.serialize(header: ProbeHeader(status: 0, count: 3), records: records)
+        XCTAssertEqual(data.count, ProbeWire.headerSize + 3 * ProbeWire.recordSize)
+        let (header, parsed) = try ProbeWire.parse(data)
+        XCTAssertEqual(header.status, 0)
+        XCTAssertEqual(header.count, 3)
+        XCTAssertEqual(parsed.count, 3)
+        XCTAssertEqual(parsed[0].id, 1)
+        XCTAssertEqual(parsed[0].result, 60)
+        XCTAssertEqual(parsed[1].aux, 29)
+        XCTAssertEqual(parsed[2].id, 7)
+    }
+
+    func testEmptyRecords() throws {
+        let data = ProbeWire.serialize(header: ProbeHeader(status: 2, count: 0), records: [])
+        let (header, records) = try ProbeWire.parse(data)
+        XCTAssertEqual(header.status, 2)
+        XCTAssertTrue(records.isEmpty)
+    }
+
+    func testTruncatedHeader() {
+        XCTAssertThrowsError(try ProbeWire.parse(Data(repeating: 0, count: 4)))
+    }
+
+    func testTruncatedRecords() {
+        var data = ProbeWire.serialize(header: ProbeHeader(status: 0, count: 2),
+                                       records: [ProbeCheckRecord(id: 1, result: 1, aux: 1)])
+        // Header claims 2 records but only 1 follows.
+        data.removeLast(ProbeWire.recordSize)
+        XCTAssertThrowsError(try ProbeWire.parse(data))
+    }
+
+    func testAbsurdRecordCount() {
+        var data = ProbeWire.serialize(header: ProbeHeader(status: 0, count: 0), records: [])
+        // Corrupt the count field to a huge value.
+        data.withUnsafeMutableBytes { raw in
+            let ptr = raw.baseAddress!.assumingMemoryBound(to: Int32.self)
+            ptr.advanced(by: 1).pointee = 1_000_000
+        }
+        XCTAssertThrowsError(try ProbeWire.parse(data))
+    }
+}
+
 final class ServePlistTests: XCTestCase {
     func testBuildsValidStructure() {
         let plist = ServePlist.build(label: "com.aegir.serve",

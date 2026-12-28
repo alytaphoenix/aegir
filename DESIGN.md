@@ -105,6 +105,10 @@ Syntax follows the local `pf.conf(5)` man page: `user` is a trailing rule qualif
 Jail on: `pfctl -E` (reference-counted on macOS; daemon records whether *it* enabled pf) + load anchor + `chmod 0700 /var/log/aegir`.
 Jail off: flush anchor (`pfctl -a com.aegir.jail -F all`) + `pfctl -X` only if the daemon enabled pf + `chmod 0755 /var/log/aegir`.
 
+### Jail enforcement matrix (`aegir jail test`)
+
+`aegir jail test` runs a forked probe that drops to `_splash` (fail-closed) and executes an enforcement matrix, reporting each check with PASS/FAIL plus the pf block-counter delta. Egress checks (all must be **blocked**): TCP to 1.1.1.1:443, 8.8.8.8:53, 9.9.9.9:443; TCP to the machine's **own external IPv4** (hairpin — proves only loopback works, not just "the internet"); a UDP DNS query to 8.8.8.8:53 awaiting a response; and `getaddrinfo("example.com")`. Loopback positive controls (all must **work**): a real TCP connect + data exchange with a parent-side listener on 127.0.0.1 (PING bytes verified), and a connect to a closed loopback port (expect ECONNREFUSED — pf passed it). The probe wire format (header + fixed-size records over a pipe) lives in `AegirCore.ProbeWire` with unit tests; the probe is bounded by a 90s parent deadline. Exit code is 0 only when every check passes.
+
 ## Socket protocol
 
 NDJSON over Unix domain sockets. One request per connection, one response, then close.

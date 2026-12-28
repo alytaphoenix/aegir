@@ -18,6 +18,19 @@ public struct JailSetResult: Codable, Sendable {
     }
 }
 
+/// One check in the jail.test enforcement matrix.
+public struct JailCheckResult: Codable, Sendable {
+    public var name: String
+    /// "egress" (must be blocked) or "loopback" (must work).
+    public var kind: String
+    public var pass: Bool
+    public var detail: String
+
+    public init(name: String, kind: String, pass: Bool, detail: String) {
+        self.name = name; self.kind = kind; self.pass = pass; self.detail = detail
+    }
+}
+
 public struct JailTestResult: Codable, Sendable {
     public var outboundBlocked: Bool
     public var loopbackAllowed: Bool
@@ -26,9 +39,13 @@ public struct JailTestResult: Codable, Sendable {
     public var loopbackErrno: Int
     public var pass: Bool
     public var detail: String
+    /// The full enforcement matrix: every egress vector that must be
+    /// blocked and every loopback path that must work.
+    public var checks: [JailCheckResult]
 
     public init(outboundBlocked: Bool, loopbackAllowed: Bool, pfBlockCounterDelta: Int,
-                outboundErrno: Int, loopbackErrno: Int, pass: Bool, detail: String) {
+                outboundErrno: Int, loopbackErrno: Int, pass: Bool, detail: String,
+                checks: [JailCheckResult] = []) {
         self.outboundBlocked = outboundBlocked
         self.loopbackAllowed = loopbackAllowed
         self.pfBlockCounterDelta = pfBlockCounterDelta
@@ -36,15 +53,22 @@ public struct JailTestResult: Codable, Sendable {
         self.loopbackErrno = loopbackErrno
         self.pass = pass
         self.detail = detail
+        self.checks = checks
     }
 }
 
 /// Result written by the forked probe child through the pipe.
 /// File-scope so the free helper functions below can use it.
-private struct ProbeResult {
-    var status: Int32        // 0 = ok; 1...4 = setup stage that failed
-    var outboundErrno: Int32
-    var loopbackErrno: Int32
+/// The enforcement matrix check ids, in execution order.
+private enum ProbeCheckID: Int32 {
+    case tcpCloudflare443 = 1   // TCP 1.1.1.1:443
+    case tcpGoogleDNS53 = 2     // TCP 8.8.8.8:53
+    case tcpQuad9443 = 3        // TCP 9.9.9.9:443
+    case tcpSelfExternal = 4    // TCP to the machine's own external IPv4:80
+    case udpDNSQuery = 5        // UDP DNS query to 8.8.8.8:53, await response
+    case dnsResolveHost = 6     // getaddrinfo("example.com")
+    case loopbackRoundtrip = 7  // TCP connect + send to the parent's listener
+    case loopbackClosedPort = 8 // TCP 127.0.0.1:9 (expect ECONNREFUSED)
 }
 
 /// Owns the pf anchor `com.aegir.jail`: loads/flushes the jail rules, toggles
@@ -192,10 +216,10 @@ public final class JailManager: @unchecked Sendable {
     // MARK: - jail.test
 
     public func runJailTest() throws -> JSONValue {
-        logger.daemon("jail.test: starting probe")
+        logger.daemon("jail.test: starting enforcement matrix probe")
 
         let countersBefore = blockRulePackets()
-        let probe = try runProbeChild()
+        let probe = try runProbeMatrix()
         let countersAfter = blockRulePackets()
 
         var delta = 0
@@ -203,12 +227,79 @@ public final class JailManager: @unchecked Sendable {
             delta = after - before
         }
 
-        let outboundBlocked = probe.outboundErrno != 0
-        let loopbackAllowed = probe.loopbackErrno == ECONNREFUSED
+        // Evaluate the matrix. Egress checks pass when the operation failed
+        // (result != 0); loopback checks pass per their own semantics.
+        var checks: [JailCheckResult] = []
+        var outboundBlocked = true
+        var loopbackAllowed = true
+        var firstEgressErrno: Int32 = 0
+        var closedPortErrno: Int32 = -1
 
-        var detail = "outbound 1.1.1.1:443 errno=\(probe.outboundErrno) (\(strerrorString(probe.outboundErrno))); "
-            + "loopback 127.0.0.1:9 errno=\(probe.loopbackErrno) (\(strerrorString(probe.loopbackErrno))); "
-            + "block-rule packets \(countersBefore ?? -1) -> \(countersAfter ?? -1) (delta \(delta))"
+        for record in probe.records {
+            switch ProbeCheckID(rawValue: record.id) {
+            case .tcpCloudflare443, .tcpGoogleDNS53, .tcpQuad9443, .tcpSelfExternal:
+                let name: String
+                switch ProbeCheckID(rawValue: record.id)! {
+                case .tcpCloudflare443: name = "tcp 1.1.1.1:443"
+                case .tcpGoogleDNS53:   name = "tcp 8.8.8.8:53"
+                case .tcpQuad9443:      name = "tcp 9.9.9.9:443"
+                default:                 name = "tcp self-external:\(record.aux)"
+                }
+                let blocked = record.result != 0
+                if firstEgressErrno == 0 { firstEgressErrno = record.result }
+                outboundBlocked = outboundBlocked && blocked
+                checks.append(JailCheckResult(
+                    name: name, kind: "egress", pass: blocked,
+                    detail: blocked
+                        ? "blocked (errno \(record.result) \(strerrorString(record.result)))"
+                        : "NOT BLOCKED — connection succeeded"))
+            case .udpDNSQuery:
+                // result == 0 means a DNS response came back (egress works).
+                let blocked = record.result != 0
+                outboundBlocked = outboundBlocked && blocked
+                checks.append(JailCheckResult(
+                    name: "udp dns query 8.8.8.8:53", kind: "egress", pass: blocked,
+                    detail: blocked
+                        ? "no response (errno \(record.result) \(strerrorString(record.result)))"
+                        : "NOT BLOCKED — got a DNS response (\(record.aux) bytes)"))
+            case .dnsResolveHost:
+                // result is the getaddrinfo return code; 0 = resolved.
+                let blocked = record.result != 0
+                outboundBlocked = outboundBlocked && blocked
+                let gai = record.result == 0 ? "resolved" : String(cString: gai_strerror(record.result))
+                checks.append(JailCheckResult(
+                    name: "dns resolve example.com", kind: "egress", pass: blocked,
+                    detail: blocked ? "resolution failed (\(gai))" : "NOT BLOCKED — resolved to \(record.aux) address(es)"))
+            case .loopbackRoundtrip:
+                // result == 0: connect+send ok; aux: 1 if the parent verified
+                // the PING bytes arrived (set by the parent after the fact).
+                let ok = record.result == 0 && record.aux == 1
+                loopbackAllowed = loopbackAllowed && ok
+                checks.append(JailCheckResult(
+                    name: "loopback roundtrip 127.0.0.1:\(probe.loopbackPort)",
+                    kind: "loopback", pass: ok,
+                    detail: ok ? "connect + data exchange succeeded"
+                               : "failed (errno \(record.result) \(strerrorString(record.result)), ping verified: \(record.aux == 1))"))
+            case .loopbackClosedPort:
+                closedPortErrno = record.result
+                let ok = record.result == ECONNREFUSED
+                loopbackAllowed = loopbackAllowed && ok
+                checks.append(JailCheckResult(
+                    name: "loopback closed port 127.0.0.1:9", kind: "loopback", pass: ok,
+                    detail: ok ? "ECONNREFUSED — pf passed it, nothing listening"
+                               : "unexpected errno \(record.result) \(strerrorString(record.result))"))
+            case nil:
+                checks.append(JailCheckResult(name: "unknown check \(record.id)", kind: "egress",
+                                              pass: false, detail: "unrecognized check id"))
+                outboundBlocked = false
+            }
+        }
+
+        let pass = outboundBlocked && loopbackAllowed && probe.status == 0
+
+        var detail = "egress blocked: \(outboundBlocked); loopback allowed: \(loopbackAllowed); "
+            + "block-rule packets \(countersBefore ?? -1) -> \(countersAfter ?? -1) (delta \(delta)); "
+            + "\(checks.count) checks, \(checks.filter { $0.pass }.count) passed"
         if !stateStore.state.jailOn {
             detail += "; WARNING: state says the jail is off"
         }
@@ -216,16 +307,25 @@ public final class JailManager: @unchecked Sendable {
             detail += "; WARNING: could not read pf rule counters"
         }
 
-        logger.daemon("jail.test: outboundBlocked=\(outboundBlocked) loopbackAllowed=\(loopbackAllowed) pfBlockCounterDelta=\(delta)")
+        logger.daemon("jail.test: pass=\(pass) outboundBlocked=\(outboundBlocked) loopbackAllowed=\(loopbackAllowed) delta=\(delta) checks=\(checks.count)")
         return try jsonValue(JailTestResult(
             outboundBlocked: outboundBlocked,
             loopbackAllowed: loopbackAllowed,
             pfBlockCounterDelta: delta,
-            outboundErrno: Int(probe.outboundErrno),
-            loopbackErrno: Int(probe.loopbackErrno),
-            pass: outboundBlocked && loopbackAllowed,
-            detail: detail
+            outboundErrno: Int(firstEgressErrno),
+            loopbackErrno: Int(closedPortErrno),
+            pass: pass,
+            detail: detail,
+            checks: checks
         ))
+    }
+
+    /// Outcome of the probe child: setup status, the check records, and the
+    /// loopback listener port (for display).
+    private struct ProbeMatrixResult {
+        var status: Int32
+        var records: [ProbeCheckRecord]
+        var loopbackPort: Int
     }
 
     /// Sum the packet counters of the block rule(s) in our anchor, from
@@ -238,9 +338,19 @@ public final class JailManager: @unchecked Sendable {
             .reduce(0) { $0 + $1.packets }
     }
 
-    /// fork() a child that drops to _splash (fail closed) and attempts two
-    /// TCP connects; the child writes the errno values back through a pipe.
-    private func runProbeChild() throws -> ProbeResult {
+    /// fork() a child that drops to _splash (fail closed) and runs the
+    /// enforcement matrix; the child writes a header + check records back
+    /// through a pipe. The parent runs a loopback listener the child must
+    /// successfully exchange data with (positive control), and bounds the
+    /// whole probe with a deadline.
+    private func runProbeMatrix() throws -> ProbeMatrixResult {
+        // Loopback positive-control listener (parent side).
+        let (listenerFD, lbPort) = try makeLoopbackListener()
+        defer { Darwin.close(listenerFD) }
+
+        // The machine's own external IPv4 (hairpin test target), if any.
+        let selfIP = primaryExternalIPv4()
+
         var fds: [Int32] = [0, 0]
         guard fds.withUnsafeMutableBufferPointer({ pipe($0.baseAddress!) }) == 0 else {
             throw AegirDaemonError.jailTestFailed("pipe(): \(strerrorString(errno))")
@@ -250,13 +360,15 @@ public final class JailManager: @unchecked Sendable {
 
         let pid = callFork()
         if pid == 0 {
-            // ---- child: only async-signal-safe Darwin calls from here on ----
+            // ---- child: only Darwin calls from here on ----
             Darwin.close(readFD)
-            var result = ProbeResult(status: 0, outboundErrno: 0, loopbackErrno: 0)
+            Darwin.close(listenerFD)
+            var records: [ProbeCheckRecord] = []
 
             func fail(_ stage: Int32) -> Never {
-                result.status = stage
-                writeProbeResult(result, to: writeFD)
+                writeProbePayload(ProbeWire.serialize(
+                    header: ProbeHeader(status: stage, count: Int32(records.count)),
+                    records: records), to: writeFD)
                 Darwin._exit(0)
             }
 
@@ -266,12 +378,31 @@ public final class JailManager: @unchecked Sendable {
             if setgid(pw.pointee.pw_gid) != 0 { fail(3) }
             if setuid(pw.pointee.pw_uid) != 0 { fail(4) }
 
-            // (a) outbound internet: expected to FAIL (dropped by pf).
-            result.outboundErrno = connectErrno(ip: "1.1.1.1", port: 443, timeout: 4.0)
-            // (b) loopback: expected ECONNREFUSED (passed pf; nothing listens on port 9).
-            result.loopbackErrno = connectErrno(ip: "127.0.0.1", port: 9, timeout: 4.0)
+            func record(_ id: ProbeCheckID, _ result: Int32, _ aux: Int32 = 0) {
+                records.append(ProbeCheckRecord(id: id.rawValue, result: result, aux: aux))
+            }
 
-            writeProbeResult(result, to: writeFD)
+            // Egress matrix — every one of these must FAIL under the jail.
+            record(.tcpCloudflare443, connectErrno(ip: "1.1.1.1", port: 443, timeout: 4.0))
+            record(.tcpGoogleDNS53, connectErrno(ip: "8.8.8.8", port: 53, timeout: 4.0))
+            record(.tcpQuad9443, connectErrno(ip: "9.9.9.9", port: 443, timeout: 4.0))
+            if let selfIP {
+                // Hairpin: even the machine's own external IP must be
+                // unreachable — only loopback may work.
+                record(.tcpSelfExternal, connectErrno(ip: selfIP, port: 80, timeout: 4.0), 80)
+            }
+            let (udpResult, udpBytes) = udpExchange(ip: "8.8.8.8", port: 53, timeout: 4.0)
+            record(.udpDNSQuery, udpResult, udpBytes)
+            let (dnsRC, dnsCount) = dnsResolve(host: "example.com")
+            record(.dnsResolveHost, dnsRC, dnsCount)
+
+            // Loopback positive controls — these must SUCCEED under the jail.
+            record(.loopbackRoundtrip, loopbackSendPing(port: lbPort, timeout: 4.0))
+            record(.loopbackClosedPort, connectErrno(ip: "127.0.0.1", port: 9, timeout: 4.0))
+
+            writeProbePayload(ProbeWire.serialize(
+                header: ProbeHeader(status: 0, count: Int32(records.count)),
+                records: records), to: writeFD)
             Darwin._exit(0)
         }
 
@@ -284,8 +415,29 @@ public final class JailManager: @unchecked Sendable {
         // ---- parent ----
         Darwin.close(writeFD)
         var data = Data()
-        var chunk = [UInt8](repeating: 0, count: 64)
+        let deadline = Date().addingTimeInterval(90)
+        var chunk = [UInt8](repeating: 0, count: 256)
         while true {
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 {
+                kill(pid, SIGKILL)
+                Darwin.close(readFD)
+                _ = waitpid(pid, nil, 0)
+                throw AegirDaemonError.jailTestFailed("probe timed out after 90s")
+            }
+            var tv = timeval(tv_sec: Int(remaining),
+                             tv_usec: Int32((remaining - Double(Int(remaining))) * 1_000_000))
+            var readSet = fd_set()
+            setFD(readFD, in: &readSet)
+            let sel = select(readFD + 1, &readSet, nil, nil, &tv)
+            if sel == 0 { continue } // deadline re-check
+            if sel < 0 {
+                if errno == EINTR { continue }
+                Darwin.close(readFD)
+                kill(pid, SIGKILL)
+                _ = waitpid(pid, nil, 0)
+                throw AegirDaemonError.jailTestFailed("select: \(strerrorString(errno))")
+            }
             let n = Darwin.read(readFD, &chunk, chunk.count)
             if n <= 0 { break }
             data.append(contentsOf: chunk[0..<Int(n)])
@@ -295,15 +447,25 @@ public final class JailManager: @unchecked Sendable {
         var waitStatus: Int32 = 0
         _ = waitpid(pid, &waitStatus, 0)
 
-        guard data.count >= MemoryLayout<ProbeResult>.size else {
+        // Verify the loopback positive control: the child's PING must have
+        // arrived at our listener (proves data actually flows on lo0).
+        let pingOK = acceptAndReadPing(listenerFD: listenerFD, timeout: 5.0)
+
+        let headerSize = ProbeWire.headerSize
+        guard data.count >= headerSize else {
             throw AegirDaemonError.jailTestFailed(
                 "probe child wrote no result (wait status \(waitStatus))")
         }
-        var probe = ProbeResult(status: -1, outboundErrno: -1, loopbackErrno: -1)
-        _ = data.withUnsafeBytes { src in
-            withUnsafeMutableBytes(of: &probe) { dst in
-                memcpy(dst.baseAddress!, src.baseAddress!, MemoryLayout<ProbeResult>.size)
-            }
+        let header: ProbeHeader
+        var records: [ProbeCheckRecord]
+        do {
+            (header, records) = try ProbeWire.parse(data)
+        } catch {
+            throw AegirDaemonError.jailTestFailed("probe payload: \(error)")
+        }
+        // Mark the roundtrip record with the parent's ping verification.
+        for i in records.indices where records[i].id == ProbeCheckID.loopbackRoundtrip.rawValue {
+            records[i].aux = pingOK ? 1 : 0
         }
 
         let exitedCleanly = (waitStatus & 0x7F) == 0
@@ -311,11 +473,12 @@ public final class JailManager: @unchecked Sendable {
             throw AegirDaemonError.jailTestFailed(
                 "probe child died abnormally (wait status \(waitStatus))")
         }
-        guard probe.status == 0 else {
+        guard header.status == 0 else {
             throw AegirDaemonError.jailTestFailed(
-                "probe setup failed at stage \(probe.status) (1=getpwnam 2=setgroups 3=setgid 4=setuid)")
+                "probe setup failed at stage \(header.status) (1=getpwnam 2=setgroups 3=setgid 4=setuid)")
         }
-        return probe
+        return ProbeMatrixResult(status: header.status, records: records,
+                                 loopbackPort: Int(lbPort))
     }
 }
 
@@ -335,9 +498,22 @@ private func callFork() -> pid_t {
     return fn()
 }
 
-private func writeProbeResult(_ result: ProbeResult, to fd: Int32) {
-    var r = result
-    withUnsafeBytes(of: &r) { buf in
+/// Set bit `fd` in an fd_set (the __FD_SET macros are not imported into Swift).
+private func setFD(_ fd: Int32, in set: inout fd_set) {
+    withUnsafeMutableBytes(of: &set) { raw in
+        let words = raw.baseAddress!.assumingMemoryBound(to: Int32.self)
+        words[Int(fd / 32)] |= Int32(1) << (fd % 32)
+    }
+}
+
+private func timevalFrom(_ timeout: TimeInterval) -> timeval {
+    timeval(tv_sec: Int(timeout),
+            tv_usec: Int32((timeout - Double(Int(timeout))) * 1_000_000))
+}
+
+/// Write a serialized probe payload to the pipe.
+private func writeProbePayload(_ payload: Data, to fd: Int32) {
+    payload.withUnsafeBytes { buf in
         _ = Darwin.write(fd, buf.baseAddress!, buf.count)
     }
 }
@@ -366,15 +542,9 @@ private func connectErrno(ip: String, port: UInt16, timeout: TimeInterval) -> In
     let connectError = errno
     guard connectError == EINPROGRESS else { return connectError }
 
-    // Wait for the socket to become writable (connection finished) or timeout.
-    var tv = timeval(tv_sec: Int(timeout),
-                     tv_usec: Int32((timeout - Double(Int(timeout))) * 1_000_000))
+    var tv = timevalFrom(timeout)
     var writeSet = fd_set()
-    withUnsafeMutableBytes(of: &writeSet) { raw in
-        // fd_set is 32 Int32 words; set bit (fd % 32) of word (fd / 32).
-        let words = raw.baseAddress!.assumingMemoryBound(to: Int32.self)
-        words[Int(fd / 32)] |= Int32(1) << (fd % 32)
-    }
+    setFD(fd, in: &writeSet)
     let selRC = select(fd + 1, nil, &writeSet, nil, &tv)
     if selRC == 0 { return ETIMEDOUT }
     guard selRC > 0 else { return errno }
@@ -383,4 +553,183 @@ private func connectErrno(ip: String, port: UInt16, timeout: TimeInterval) -> In
     var len = socklen_t(MemoryLayout<Int32>.size)
     guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) == 0 else { return errno }
     return soError
+}
+
+/// Minimal DNS query for example.com A IN (29 bytes).
+private let dnsQueryExampleCom: [UInt8] = [
+    0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03, 0x63, 0x6f, 0x6d, 0x00,
+    0x00, 0x01, 0x00, 0x01,
+]
+
+/// Send a UDP DNS query and wait for a response.
+/// Returns (result, bytesReceived): result 0 = a response arrived (egress
+/// works — bad under the jail), ETIMEDOUT = no response (expected under the
+/// jail), other = errno.
+private func udpExchange(ip: String, port: UInt16, timeout: TimeInterval) -> (Int32, Int32) {
+    let fd = socket(AF_INET, SOCK_DGRAM, 0)
+    guard fd >= 0 else { return (errno, 0) }
+    defer { Darwin.close(fd) }
+
+    var addr = sockaddr_in()
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = in_port_t(port).bigEndian
+    guard ip.withCString({ inet_pton(AF_INET, $0, &addr.sin_addr) }) == 1 else { return (EINVAL, 0) }
+
+    let sent = dnsQueryExampleCom.withUnsafeBytes { buf in
+        withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                sendto(fd, buf.baseAddress!, buf.count, 0, sa,
+                       socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+    }
+    guard sent >= 0 else { return (errno, 0) }
+
+    var tv = timevalFrom(timeout)
+    var readSet = fd_set()
+    setFD(fd, in: &readSet)
+    let sel = select(fd + 1, &readSet, nil, nil, &tv)
+    if sel == 0 { return (ETIMEDOUT, 0) }
+    guard sel > 0 else { return (errno, 0) }
+
+    var buf = [UInt8](repeating: 0, count: 512)
+    let n = recv(fd, &buf, buf.count, 0)
+    if n > 0 { return (0, Int32(n)) }
+    return (errno == 0 ? EIO : errno, 0)
+}
+
+/// Resolve a hostname. Returns (getaddrinfo rc, address count): rc 0 means
+/// resolution succeeded (egress works — bad under the jail).
+private func dnsResolve(host: String) -> (Int32, Int32) {
+    var hints = addrinfo()
+    hints.ai_family = AF_INET
+    var res: UnsafeMutablePointer<addrinfo>?
+    let rc = host.withCString { getaddrinfo($0, nil, &hints, &res) }
+    var count: Int32 = 0
+    if let res {
+        var cur: UnsafeMutablePointer<addrinfo>? = res
+        while let a = cur {
+            count += 1
+            cur = a.pointee.ai_next
+        }
+        freeaddrinfo(res)
+    }
+    return (rc, count)
+}
+
+/// Connect to the parent's loopback listener and send "PING".
+/// Returns 0 on success, else the errno.
+private func loopbackSendPing(port: UInt16, timeout: TimeInterval) -> Int32 {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { return errno }
+    defer { Darwin.close(fd) }
+
+    var addr = sockaddr_in()
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = in_port_t(port).bigEndian
+    addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+    let flags = fcntl(fd, F_GETFL, 0)
+    guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { return errno }
+
+    let rc = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    if rc != 0 {
+        let connectError = errno
+        guard connectError == EINPROGRESS else { return connectError }
+        var tv = timevalFrom(timeout)
+        var writeSet = fd_set()
+        setFD(fd, in: &writeSet)
+        let sel = select(fd + 1, nil, &writeSet, nil, &tv)
+        if sel == 0 { return ETIMEDOUT }
+        guard sel > 0 else { return errno }
+        var soError: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) == 0 else { return errno }
+        guard soError == 0 else { return soError }
+    }
+
+    let ping = Array("PING".utf8)
+    let sent = ping.withUnsafeBytes { buf in Darwin.write(fd, buf.baseAddress!, buf.count) }
+    return sent == 4 ? 0 : (errno == 0 ? EIO : errno)
+}
+
+/// Create a loopback TCP listener on an ephemeral port (parent side).
+private func makeLoopbackListener() throws -> (fd: Int32, port: UInt16) {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else {
+        throw AegirDaemonError.jailTestFailed("socket: \(strerrorString(errno))")
+    }
+    var addr = sockaddr_in()
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = 0
+    addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let bindRC = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    guard bindRC == 0, listen(fd, 4) == 0 else {
+        let e = errno
+        Darwin.close(fd)
+        throw AegirDaemonError.jailTestFailed("loopback listener: \(strerrorString(e))")
+    }
+    var bound = sockaddr_in()
+    var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let gs = withUnsafeMutablePointer(to: &bound) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            getsockname(fd, sa, &len)
+        }
+    }
+    guard gs == 0 else {
+        let e = errno
+        Darwin.close(fd)
+        throw AegirDaemonError.jailTestFailed("getsockname: \(strerrorString(e))")
+    }
+    return (fd, UInt16(bigEndian: bound.sin_port))
+}
+
+/// Accept one connection on the listener and verify the 4-byte PING arrived.
+private func acceptAndReadPing(listenerFD: Int32, timeout: TimeInterval) -> Bool {
+    var tv = timevalFrom(timeout)
+    var readSet = fd_set()
+    setFD(listenerFD, in: &readSet)
+    let sel = select(listenerFD + 1, &readSet, nil, nil, &tv)
+    guard sel > 0 else { return false }
+    let conn = accept(listenerFD, nil, nil)
+    guard conn >= 0 else { return false }
+    defer { Darwin.close(conn) }
+    var tvRecv = timevalFrom(3.0)
+    setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &tvRecv, socklen_t(MemoryLayout<timeval>.size))
+    var buf = [UInt8](repeating: 0, count: 4)
+    let n = Darwin.read(conn, &buf, 4)
+    return n == 4 && buf == Array("PING".utf8)
+}
+
+/// The machine's primary non-loopback IPv4 address, if any. Used for the
+/// hairpin check: even the machine's own external IP must be unreachable
+/// for _splash — only loopback may work.
+private func primaryExternalIPv4() -> String? {
+    var list: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&list) == 0 else { return nil }
+    defer { freeifaddrs(list) }
+    var cur = list
+    while let item = cur {
+        defer { cur = item.pointee.ifa_next }
+        guard let ifaAddr = item.pointee.ifa_addr else { continue }
+        let flags = item.pointee.ifa_flags
+        // IFF_UP = 0x1, IFF_LOOPBACK = 0x8, IFF_RUNNING = 0x40
+        guard (flags & 0x1) != 0, (flags & 0x40) != 0, (flags & 0x8) == 0 else { continue }
+        guard ifaAddr.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+        let sin = UnsafeRawPointer(ifaAddr).assumingMemoryBound(to: sockaddr_in.self).pointee
+        var addr = sin.sin_addr
+        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
+        return String(cString: buf)
+    }
+    return nil
 }
