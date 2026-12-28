@@ -315,17 +315,21 @@ else
     echo "bootstrapped system/$LABEL"
 fi
 
-# Give the daemon a moment to create its sockets.
-for ((i = 0; i < 50; i++)); do
-    if [[ -S "$RUNDIR/stats.sock" ]]; then
+# Wait until the daemon actually answers on the stats socket — not just
+# until the socket file exists (a stale file from the previous daemon
+# instance survives kickstart -k and is not yet connectable).
+daemon_up=0
+for ((i = 0; i < 100; i++)); do
+    if [[ -S "$RUNDIR/stats.sock" ]] && "$PREFIX/bin/aegir" ping >/dev/null 2>&1; then
+        daemon_up=1
         break
     fi
     sleep 0.1
 done
-if [[ -S "$RUNDIR/stats.sock" ]]; then
-    echo "daemon is up: $RUNDIR/stats.sock exists"
+if [[ "$daemon_up" == "1" ]]; then
+    echo "daemon is up and answering on $RUNDIR/stats.sock"
 else
-    echo "warning: $RUNDIR/stats.sock did not appear within ~5s;" >&2
+    echo "warning: daemon did not answer on $RUNDIR/stats.sock within ~10s;" >&2
     echo "         check $LOGDIR/aegird.log and 'sudo launchctl print system/$LABEL'" >&2
 fi
 
@@ -333,7 +337,12 @@ fi
 
 if [[ "$JAIL_ON" == "1" ]]; then
     step "Turning the jail on"
-    "$PREFIX/bin/aegir" jail on
+    if [[ "$daemon_up" == "1" ]]; then
+        "$PREFIX/bin/aegir" jail on
+    else
+        echo "warning: skipping jail-on because the daemon is not answering;" >&2
+        echo "         run 'aegir jail on' once it is up" >&2
+    fi
 fi
 
 cat <<EOF
