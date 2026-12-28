@@ -8,7 +8,7 @@ Named for Ægir, the Norse sea jötunn who kept the gods in his hall.
 
 - **Network jail**: Splash runs as a dedicated, hidden service user `_splash`; a pf anchor (`com.aegir.jail`) blocks all of that user's outbound traffic except loopback. DNS, telemetry, model phone-home — everything is dropped, and the pf rule counters prove it.
 - **Brokered updates**: the root daemon (`aegird`) downloads engine releases and Hugging Face models on your behalf, verifies sha256 against root-owned pins, and installs them into the locked store. The jailed process never touches the network, not even for updates.
-- **Locked caches and models**: `/var/db/aegir/cache` is `_splash`-only (`0700`); the model store is `_splash:admin` (`0750`/`0640`) — no world access anywhere.
+- **Locked caches and models**: `/var/db/aegir/cache` (incl. the SSD cache) is `_splash`-only (`0700`) in both jail states; the model store is sudo-only (`0700`/`0600`) while the jail is up, admin-readable (`0750`/`0640`) only when it's down — no world access anywhere.
 - **Logs need sudo, stats don't**: while the jail is on, `/var/log/aegir` is `0700 root:wheel`. The stats Unix socket stays readable by admin users either way.
 - **Jail on/off**: one command; state persists across reboots (the daemon re-applies the jail at boot).
 - **Menu bar app**: `AegirBar` shows jail state in the status bar with one-click jail toggle, jail test, update check, and a live stats window.

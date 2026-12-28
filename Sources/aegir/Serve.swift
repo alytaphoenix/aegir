@@ -218,7 +218,8 @@ enum Serve {
         if let revision, !revision.isEmpty {
             argv.append(contentsOf: ["--revision", revision])
         }
-        argv.append(contentsOf: passthrough)
+        // Pin the SSD cache inside the locked tree when persistence is on.
+        argv.append(contentsOf: AegirUtil.withJailedSSDCacheDir(passthrough))
 
         // execve replaces this process: the launcher drops to _splash and
         // execs the engine, so signals (Ctrl-C) reach the server directly.

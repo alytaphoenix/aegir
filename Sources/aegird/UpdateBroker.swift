@@ -338,11 +338,15 @@ public final class UpdateBroker: @unchecked Sendable {
         guard chownResult.exitCode == 0 else {
             throw AegirDaemonError.brokerError("chown -R failed: \(chownResult.errorOutput)")
         }
-        applyPermissions(root: stagingRoot, dirMode: 0o750, fileMode: 0o640)
+        // Modes follow the jail state: while jailed the store gets no
+        // group/other bits at all (sudo required to read); unjailed the
+        // admin group may read.
+        let modes = AegirUtil.modelStoreModes(jailed: stateStore.state.jailOn)
+        applyPermissions(root: stagingRoot, dirMode: mode_t(modes.dir), fileMode: mode_t(modes.file))
 
         // 4. Move into the model store at /var/db/aegir/models/<cacheName>/.
         try fm.createDirectory(atPath: AegirPaths.modelsDir, withIntermediateDirectories: true)
-        chmod(AegirPaths.modelsDir, 0o750)
+        chmod(AegirPaths.modelsDir, mode_t(modes.dir))
         chown(AegirPaths.modelsDir, uid, gid)
         let destRoot = (AegirPaths.modelsDir as NSString).appendingPathComponent(cacheName)
         try? fm.removeItem(atPath: destRoot)

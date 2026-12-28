@@ -66,8 +66,9 @@ public final class ServeManager: @unchecked Sendable {
         if let revision, !revision.isEmpty {
             programArguments.append(contentsOf: ["--revision", revision])
         }
+        // Pin the SSD cache inside the locked tree when persistence is on.
         if let passthrough {
-            programArguments.append(contentsOf: passthrough)
+            programArguments.append(contentsOf: AegirUtil.withJailedSSDCacheDir(passthrough))
         }
 
         // The launcher passes SPLASH_*/HF_* through its environment

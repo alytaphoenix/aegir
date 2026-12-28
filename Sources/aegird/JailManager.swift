@@ -69,6 +69,8 @@ private enum ProbeCheckID: Int32 {
     case dnsResolveHost = 6     // getaddrinfo("example.com")
     case loopbackRoundtrip = 7  // TCP connect + send to the parent's listener
     case loopbackClosedPort = 8 // TCP 127.0.0.1:9 (expect ECONNREFUSED)
+    case readLogDir = 9         // open /var/log/aegir as _splash
+    case readStateFile = 10     // open /var/db/aegir/state.json as _splash
 }
 
 /// Owns the pf anchor `com.aegir.jail`: loads/flushes the jail rules, toggles
@@ -158,8 +160,10 @@ public final class JailManager: @unchecked Sendable {
                                                load.errorOutput)
         }
 
-        // 5. Lock the logs down while the jail is on.
+        // 5. Lock the logs down while the jail is on, and lock the whole
+        //    data tree to sudo-only (models included).
         chmod(AegirPaths.logDir, 0o700)
+        applyDataPermissions(jailed: true)
 
         // 6. Persist.
         try stateStore.update {
@@ -192,12 +196,41 @@ public final class JailManager: @unchecked Sendable {
         }
 
         chmod(AegirPaths.logDir, 0o755)
+        applyDataPermissions(jailed: false)
 
         try stateStore.update {
             $0.jailOn = false
             $0.pfEnabledByUs = enabledByUs
         }
         logger.daemon("jail.off: anchor flushed, \(AegirPaths.logDir) is 0755, state saved")
+    }
+
+    /// Apply the data-tree permission policy for the jail state. Jailed:
+    /// the model store gets no group/other bits at all (sudo required to
+    /// read). Unjailed: the admin group may read models again. The cache,
+    /// tmp and home dirs stay _splash-only (0700) in BOTH states — they
+    /// hold conversation-derived data (KV pages, states) and are never
+    /// group/world readable.
+    private func applyDataPermissions(jailed: Bool) {
+        let modes = AegirUtil.modelStoreModes(jailed: jailed)
+        applyModes(root: AegirPaths.modelsDir, dirMode: modes.dir, fileMode: modes.file)
+        for path in [AegirPaths.cacheDir, AegirPaths.tmpDir, AegirPaths.homeDir] {
+            chmod(path, 0o700)
+        }
+    }
+
+    private func applyModes(root: String, dirMode: UInt16, fileMode: UInt16) {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: root, isDirectory: &isDir), isDir.boolValue else { return }
+        chmod(root, mode_t(dirMode))
+        guard let enumerator = fm.enumerator(atPath: root) else { return }
+        for case let name as String in enumerator {
+            let full = (root as NSString).appendingPathComponent(name)
+            var subIsDir: ObjCBool = false
+            guard fm.fileExists(atPath: full, isDirectory: &subIsDir) else { continue }
+            chmod(full, mode_t(subIsDir.boolValue ? dirMode : fileMode))
+        }
     }
 
     private func writeRulesFile() throws {
@@ -288,6 +321,20 @@ public final class JailManager: @unchecked Sendable {
                     name: "loopback closed port 127.0.0.1:9", kind: "loopback", pass: ok,
                     detail: ok ? "ECONNREFUSED — pf passed it, nothing listening"
                                : "unexpected errno \(record.result) \(strerrorString(record.result))"))
+            case .readLogDir:
+                // Jailed: the log dir is root-only, so the jailed process
+                // must get EACCES. Unjailed it is 0755 and readable.
+                let jailed = stateStore.state.jailOn
+                let ok = jailed ? (record.result == EACCES) : (record.result == 0)
+                checks.append(JailCheckResult(
+                    name: "jailed process reads /var/log/aegir", kind: "permissions", pass: ok,
+                    detail: "open errno \(record.result) (\(strerrorString(record.result))) — expected \(jailed ? "EACCES (jailed)" : "success (jail off)")"))
+            case .readStateFile:
+                // state.json is root-only (0600) in both states.
+                let ok = record.result == EACCES
+                checks.append(JailCheckResult(
+                    name: "jailed process reads state.json", kind: "permissions", pass: ok,
+                    detail: "open errno \(record.result) (\(strerrorString(record.result))) — expected EACCES"))
             case nil:
                 checks.append(JailCheckResult(name: "unknown check \(record.id)", kind: "egress",
                                               pass: false, detail: "unrecognized check id"))
@@ -295,7 +342,11 @@ public final class JailManager: @unchecked Sendable {
             }
         }
 
-        let pass = outboundBlocked && loopbackAllowed && probe.status == 0
+        // Parent-side (root) permission audit of the data tree.
+        checks.append(contentsOf: dataPermissionChecks(jailed: stateStore.state.jailOn))
+
+        // Overall pass requires EVERY check — egress, loopback, permissions.
+        let pass = probe.status == 0 && checks.allSatisfy { $0.pass }
 
         var detail = "egress blocked: \(outboundBlocked); loopback allowed: \(loopbackAllowed); "
             + "block-rule packets \(countersBefore ?? -1) -> \(countersAfter ?? -1) (delta \(delta)); "
@@ -326,6 +377,42 @@ public final class JailManager: @unchecked Sendable {
         var status: Int32
         var records: [ProbeCheckRecord]
         var loopbackPort: Int
+    }
+
+    /// Parent-side (root) permission audit of the data tree. Jailed: no
+    /// data path may grant ANY group/other bits (sudo required to read).
+    /// Unjailed: world bits must still be absent everywhere.
+    private func dataPermissionChecks(jailed: Bool) -> [JailCheckResult] {
+        var paths: [(String, String)] = [
+            ("log dir", AegirPaths.logDir),
+            ("model store", AegirPaths.modelsDir),
+            ("cache dir", AegirPaths.cacheDir),
+            ("tmp dir", AegirPaths.tmpDir),
+            ("service home", AegirPaths.homeDir),
+            ("state file", AegirPaths.stateFile),
+        ]
+        if FileManager.default.fileExists(atPath: AegirPaths.servePlist) {
+            paths.append(("serve plist", AegirPaths.servePlist))
+        }
+        var results: [JailCheckResult] = []
+        for (label, path) in paths {
+            var st = stat()
+            guard lstat(path, &st) == 0 else {
+                results.append(JailCheckResult(name: "\(label) permissions", kind: "permissions",
+                                               pass: false,
+                                               detail: "lstat failed: \(strerrorString(errno))"))
+                continue
+            }
+            let mode = st.st_mode & 0o7777
+            let groupOther = mode & 0o077
+            let world = mode & 0o007
+            let ok = jailed ? (groupOther == 0) : (world == 0)
+            let expected = jailed ? "no group/other bits (sudo required)" : "no world bits"
+            results.append(JailCheckResult(
+                name: "\(label) \(path)", kind: "permissions", pass: ok,
+                detail: "mode 0\(String(mode, radix: 8)) — expected \(expected); group/other 0\(String(groupOther, radix: 8))"))
+        }
+        return results
     }
 
     /// Sum the packet counters of the block rule(s) in our anchor, from
@@ -399,6 +486,11 @@ public final class JailManager: @unchecked Sendable {
             // Loopback positive controls — these must SUCCEED under the jail.
             record(.loopbackRoundtrip, loopbackSendPing(port: lbPort, timeout: 4.0))
             record(.loopbackClosedPort, connectErrno(ip: "127.0.0.1", port: 9, timeout: 4.0))
+
+            // Permission checks — the jailed process must not be able to
+            // read root-only data (evaluated parent-side against jail state).
+            record(.readLogDir, openErrno(path: AegirPaths.logDir))
+            record(.readStateFile, openErrno(path: AegirPaths.stateFile))
 
             writeProbePayload(ProbeWire.serialize(
                 header: ProbeHeader(status: 0, count: Int32(records.count)),
@@ -516,6 +608,16 @@ private func writeProbePayload(_ payload: Data, to fd: Int32) {
     payload.withUnsafeBytes { buf in
         _ = Darwin.write(fd, buf.baseAddress!, buf.count)
     }
+}
+
+/// open(2) a path read-only; returns 0 on success, else the errno.
+private func openErrno(path: String) -> Int32 {
+    let fd = path.withCString { open($0, O_RDONLY) }
+    if fd >= 0 {
+        Darwin.close(fd)
+        return 0
+    }
+    return errno
 }
 
 /// Non-blocking TCP connect with a timeout. Returns 0 on success, or the

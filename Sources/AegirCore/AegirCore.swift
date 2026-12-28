@@ -22,6 +22,8 @@ public enum AegirPaths {
     public static let stagingDir = "\(dbDir)/staging"
     public static let modelsDir = "\(dbDir)/models"
     public static let cacheDir = "\(dbDir)/cache"
+    /// Explicit SSD (prefix/KV) cache location inside the locked cache dir.
+    public static let ssdCacheDir = "\(cacheDir)/ssd"
     public static let tmpDir = "\(dbDir)/tmp"
     public static let homeDir = "\(dbDir)/home"
 
@@ -178,6 +180,24 @@ public enum AegirUtil {
         return parts.allSatisfy { part in
             !part.isEmpty && part.unicodeScalars.allSatisfy { allowed.contains($0) }
         }
+    }
+
+    /// Inject the jailed SSD cache location into `splash serve` arguments
+    /// when the caller enables the persistent cache without naming a
+    /// directory — so the cache always lives inside the locked tree.
+    /// Returns the arguments unchanged when no injection is needed.
+    public static func withJailedSSDCacheDir(_ args: [String]) -> [String] {
+        guard args.contains("--persistent-cache") else { return args }
+        guard !args.contains("--cache-dir"),
+              !args.contains(where: { $0.hasPrefix("--cache-dir=") }) else { return args }
+        return args + ["--cache-dir", AegirPaths.ssdCacheDir]
+    }
+
+    /// Directory/file modes for the model store depending on jail state.
+    /// Jailed: nothing for group/other (sudo required to read). Unjailed:
+    /// admin group may read (oMLX-style clients), world still nothing.
+    public static func modelStoreModes(jailed: Bool) -> (dir: UInt16, file: UInt16) {
+        jailed ? (0o700, 0o600) : (0o750, 0o640)
     }
 }
 

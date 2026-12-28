@@ -39,11 +39,12 @@
 - Installs are staged in `/var/db/aegir/staging` (root-only `0700`), then moved into place; the engine `current` symlink is flipped atomically (temp symlink + `rename`).
 - Repo names are validated against path traversal (`..`, leading `/`, non-allowlisted characters).
 
-### Locked caches and models
+### Locked caches, models, and the SSD cache
 
-- `/var/db/aegir/cache`, `tmp`, `home`: `_splash:_splash` `0700` — only the jailed process (and root) can read them.
-- `/var/db/aegir/models`: `_splash:admin` dirs `0750` / files `0640` — the service account and admin users can read; world has nothing. This lets oMLX (running as you) list models while keeping them locked from other users.
-- `/var/db/aegir/staging`, `state.json` (`0600`), `owner`: root-only.
+- `/var/db/aegir/cache` (incl. `cache/ssd`, the explicit SSD prefix/KV cache location injected by `aegir serve` when `--persistent-cache` is used), `tmp`, `home`: `_splash:_splash` `0700` in **both** jail states — they hold conversation-derived data (KV pages, states) and are never group/world readable. The launcher also points `TMPDIR` and `HOME` inside this tree, so Splash's temporary SSD cache and its default `~/Library/Caches/Splash` location both land inside the locked dirs.
+- `/var/db/aegir/models`: while the jail is **on**, dirs `0700` / files `0600` — no group/other bits at all, sudo required to read. While **off**, dirs `0750` / files `0640` (admin group may read; world never). The daemon re-applies this on every jail toggle, and the broker applies the jailed modes to models installed while the jail is up.
+- `/var/db/aegir/staging`, `state.json` (`0600`), `owner`, the serve plist (`0600`, holds the API key): root-only.
+- **Models execute as `_splash`** — any code a model file runs (e.g. pickle payloads) inherits the pf jail: user-based rules match every socket owned by `_splash`, regardless of which process created it. The launcher's environment scrub additionally blocks `DYLD_INSERT_LIBRARIES`-style injection.
 
 ### Logs need sudo, stats don't
 
@@ -73,7 +74,7 @@ The binary is installed `root:wheel 4755` — only root can modify it.
 ## Residual risks / notes
 
 - **pf `user` matching covers TCP and UDP only.** pf cannot associate other protocols (ICMP, etc.) with a user, so those are not blocked per-user. TCP/UDP covers HTTP/S, DNS, and every realistic exfil channel for an inference engine. Splash also binds loopback only and runs offline-flagged.
-- **pf `user` matching** depends on the kernel mapping sockets to credentials (stored at socket creation — our launcher drops to `_splash` before exec, so Splash's sockets carry `_splash` credentials); `aegir jail test` exists precisely to verify this on your macOS version after install. If the test fails, the jail is not holding — treat it as broken until fixed. `Scripts/test-pf-syntax.sh` verifies which rule syntaxes this macOS pf accepts (parse-only, safe).
+- **pf `user` matching** depends on the kernel mapping sockets to credentials (stored at socket creation — our launcher drops to `_splash` before exec, so Splash's sockets carry `_splash` credentials); `aegir jail test` exists precisely to verify this on your macOS version after install. The test is an enforcement **matrix**: TCP to multiple external IPs, a hairpin connect to the machine's own external IP, a UDP DNS query, DNS resolution, plus loopback positive controls (real data exchange with a parent listener) and permission audits (the jailed process must get EACCES on root-only files; every data path must have no group/other bits while jailed). It exits 0 only when every check passes — run it with the jail on *and* off (the off run must FAIL) to prove the test isn't vacuous. `Scripts/test-pf-syntax.sh` verifies which rule syntaxes this macOS pf accepts (parse-only, safe).
 - **Admin users can sudo.** The log lockdown and socket auth keep *unprivileged* processes and non-owner admins out; a determined admin with sudo can read anything. That is inherent to macOS.
 - **The broker runs as root and performs HTTPS downloads.** Manifest pins are the supply-chain control; keep `manifest.json` root-owned and review pins when aegir itself updates.
 - **AegirBar and the CLI hold no privileges.** All mutations go through the control socket's peer-uid check.

@@ -71,7 +71,7 @@ Created at install time via `dscl`: hidden (uid in 200–499), shell `/usr/bin/f
 ├── state.json                         root:wheel 0600  (jailOn, pfEnabledByUs, engine version, models)
 ├── pf/jail.rules                      root:wheel 0644  (generated)
 ├── staging/                           root:wheel 0700  (broker downloads, verified before install)
-├── models/                            _splash:admin 0750 (dirs) / 0640 (files) — service + admin read, no world
+├── models/                            _splash 0700/0600 jailed, 0750/0640 unjailed (sudo-only while jailed)
 ├── cache/                             _splash:_splash 0700  (Splash's runtime HF/SSD cache — fully locked)
 ├── tmp/                               _splash:_splash 0700
 └── home/                              _splash:_splash 0700
@@ -163,12 +163,12 @@ Rule counters come from `pfctl -a com.aegir.jail -v -s Rules` — they are the p
 ## Update broker
 
 - **Engine**: `update.check` queries `https://api.github.com/repos/incoai/splash/releases/latest`. `update.engine` downloads the release asset to `/var/db/aegir/staging`, verifies sha256 against the root-owned `manifest.json` pin (refuses unpinned versions unless `allowUnpinned`, which is audit-logged), extracts, installs to `/Library/Aegir/engines/splash/<version>/` (root:wheel, 0755), and flips the `current` symlink atomically (temp symlink + rename). The launcher execs through `current`, so the next start uses the new engine; running processes are unaffected.
-- **Models**: `update.model` lists files via the Hugging Face API (`/api/models/{repo}/tree/{revision}?recursive=true`), downloads each to staging, verifies size and sha256 (from the API's LFS metadata) when present, then `chown -R _splash:admin`, sets dirs `0750` / files `0640`, and moves into `/var/db/aegir/models/{repo}/`. Records the revision in `state.json`.
+- **Models**: `update.model` lists files via the Hugging Face API (`/api/models/{repo}/tree/{revision}?recursive=true`), downloads each to staging, verifies size and sha256 (from the API's LFS metadata) when present, then `chown -R _splash:admin` and installs in HF hub cache layout under `/var/db/aegir/models/` with modes following the jail state (`0700`/`0600` jailed — sudo only; `0750`/`0640` unjailed). Auto-installs the family's DFlash2 draft. Records the revision and commit in `state.json`.
 - The broker runs as root, which the jail does not restrict — the jail applies only to user `_splash`. All broker activity goes to `broker.log` and `audit.log`.
 
 ## Launcher environment
 
-The launcher builds the environment from scratch (never inherits the caller's wholesale): fixed `PATH`, `HOME=/var/db/aegir/home`, `TMPDIR=/var/db/aegir/tmp`, `HF_HOME=/var/db/aegir/cache`, `HF_HUB_OFFLINE=1`, `LANG=C`, `USER`/`LOGNAME`=`_splash`; `umask(077)` is set before exec. It then copies through **only** caller variables matching `SPLASH_*` or `HF_*` that it did not already set — these are read by Splash itself, never by the dynamic loader (`DYLD_*`/`LD_*` are never passed; this matters because the exec happens *after* the privilege drop, so dyld's setuid protections no longer apply). This preserves `SPLASH_API_KEY`, `HF_HUB_CACHE` and `HF_HUB_OFFLINE` (set by `aegir serve` or any parent process) while blocking `DYLD_INSERT_LIBRARIES`-style attacks. Caller-provided `HF_HUB_CACHE` wins over the default; `aegir serve` points it at the locked model store `/var/db/aegir/models` (HF hub cache layout, readable by the admin group).
+The launcher builds the environment from scratch (never inherits the caller's wholesale): fixed `PATH`, `HOME=/var/db/aegir/home`, `TMPDIR=/var/db/aegir/tmp`, `HF_HOME=/var/db/aegir/cache`, `HF_HUB_OFFLINE=1`, `LANG=C`, `USER`/`LOGNAME`=`_splash`; `umask(077)` is set before exec. It then copies through **only** caller variables matching `SPLASH_*` or `HF_*` that it did not already set — these are read by Splash itself, never by the dynamic loader (`DYLD_*`/`LD_*` are never passed; this matters because the exec happens *after* the privilege drop, so dyld's setuid protections no longer apply). This preserves `SPLASH_API_KEY`, `HF_HUB_CACHE` and `HF_HUB_OFFLINE` (set by `aegir serve` or any parent process) while blocking `DYLD_INSERT_LIBRARIES`-style attacks. Caller-provided `HF_HUB_CACHE` wins over the default; `aegir serve` points it at the locked model store `/var/db/aegir/models` (HF hub cache layout; sudo-only while jailed).
 
 Before exec the launcher verifies: the `current` symlink and the resolved binary are owned by root and not group/other-writable.
 

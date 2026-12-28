@@ -355,6 +355,34 @@ final class AegirUtilTests: XCTestCase {
         XCTAssertNotNil(port)
         XCTAssertGreaterThanOrEqual(port ?? 0, 58_000)
     }
+
+    func testJailedSSDCacheDirInjection() {
+        // No persistent cache: unchanged.
+        let plain = ["--model", "a/b", "--max-context", "64K"]
+        XCTAssertEqual(AegirUtil.withJailedSSDCacheDir(plain), plain)
+        // Persistent cache without a dir: inject the jailed location.
+        let withPersistent = ["--persistent-cache", "--model", "a/b"]
+        let injected = AegirUtil.withJailedSSDCacheDir(withPersistent)
+        XCTAssertEqual(injected.count, withPersistent.count + 2)
+        XCTAssertEqual(injected.suffix(2), ["--cache-dir", AegirPaths.ssdCacheDir])
+        XCTAssertTrue(AegirPaths.ssdCacheDir.hasPrefix(AegirPaths.cacheDir))
+        // Explicit cache dir: leave the caller's choice alone.
+        let explicit = ["--persistent-cache", "--cache-dir", "/tmp/x"]
+        XCTAssertEqual(AegirUtil.withJailedSSDCacheDir(explicit), explicit)
+        let explicitEq = ["--persistent-cache", "--cache-dir=/tmp/x"]
+        XCTAssertEqual(AegirUtil.withJailedSSDCacheDir(explicitEq), explicitEq)
+    }
+
+    func testModelStoreModes() {
+        let jailed = AegirUtil.modelStoreModes(jailed: true)
+        XCTAssertEqual(jailed.dir, 0o700)
+        XCTAssertEqual(jailed.file, 0o600)
+        XCTAssertEqual(jailed.dir & 0o077, 0)  // nothing for group/other
+        let open = AegirUtil.modelStoreModes(jailed: false)
+        XCTAssertEqual(open.dir, 0o750)
+        XCTAssertEqual(open.file, 0o640)
+        XCTAssertEqual(open.dir & 0o007, 0)    // still nothing for world
+    }
 }
 
 final class PathsTests: XCTestCase {
