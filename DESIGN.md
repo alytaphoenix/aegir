@@ -176,7 +176,9 @@ Before exec the launcher verifies: the `current` symlink and the resolved binary
 
 ## Serving and clients
 
-**`aegir serve` is the native, standalone path** — no other software required. It execs the setuid launcher with `splash serve` arguments (loopback bind, `--offline`, generated or provided API key via `SPLASH_API_KEY`), so the server process runs as `_splash` inside the jail from the start. The model store is laid out as a standard HF hub cache (`models--owner--repo/refs/<revision>` + `snapshots/<commit>/`) by the update broker, which is what lets `splash serve --offline` resolve models from the locked store with zero network access. The CLI process is replaced by the engine (exec chain), so Ctrl-C and signals reach the server directly.
+**`aegir serve` is the native, standalone path** — no other software required. Default mode starts the server **backgrounded as a launchd job** (`com.aegir.serve`): the root daemon writes a root-only plist (it contains the API key) and bootstraps it; the job runs the setuid launcher as root, the launcher's caller check allows uid 0, and it drops to `_splash` and execs the engine — so the server runs jailed with the full verification chain intact. Engine output goes to `/var/log/aegir/serve.log`; `aegir serve stop` boots the job out. `--foreground` instead execs the launcher from the CLI (output in the terminal, Ctrl-C stops).
+
+The model store is laid out as a standard HF hub cache (`models--owner--repo/refs/<revision>` + `snapshots/<commit>/`) by the update broker, which is what lets `splash serve --offline` resolve models from the locked store with zero network access. The broker also auto-installs the family's DFlash2 draft, and `aegir serve` pre-flights the store (model + draft present) with actionable errors.
 
 **Any OpenAI-compatible HTTP client works** against the served API — aegir has no client dependency. oMLX, for example, can optionally point its external-engine launcher path at `/Library/Aegir/bin/aegir-splash` to start Splash through the jail itself (same argv/env contract, same process lifecycle); this is one option among many, not a requirement.
 

@@ -13,6 +13,7 @@ public final class DaemonContext: @unchecked Sendable {
     public let jailManager: JailManager
     public let statsProvider: StatsProvider
     public let updateBroker: UpdateBroker
+    public let serveManager: ServeManager
 
     public init(startDate: Date, logger: FileLogger = .shared) {
         self.startDate = startDate
@@ -21,6 +22,7 @@ public final class DaemonContext: @unchecked Sendable {
         self.jailManager = JailManager(stateStore: stateStore, logger: logger)
         self.statsProvider = StatsProvider(stateStore: stateStore, startDate: startDate)
         self.updateBroker = UpdateBroker(stateStore: stateStore, logger: logger)
+        self.serveManager = ServeManager(logger: logger)
     }
 
     public var uptimeSeconds: Int {
@@ -185,6 +187,17 @@ public final class CommandHandler: @unchecked Sendable {
                 try context.updateBroker.updateModel(repo: repo, revision: request.revision,
                                                      includeDraft: !(request.noDraft ?? false))
             }
+        case .serveStart:
+            guard let model = request.repo, !model.isEmpty else {
+                return .failure(AegirDaemonError.badRequest("serve.start requires the 'repo' field (the model)"))
+            }
+            return Result {
+                try context.serveManager.start(model: model, revision: request.revision,
+                                               port: request.port, args: request.args,
+                                               apiKey: request.apiKey)
+            }
+        case .serveStop:
+            return Result { try context.serveManager.stop() }
         }
     }
 

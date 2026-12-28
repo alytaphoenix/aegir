@@ -1,16 +1,24 @@
 // Serve.swift — `aegir serve`: run and serve Splash natively, inside the jail.
 //
 // This is aegir's standalone serving path — no other software required.
-// The command execs the setuid launcher (aegir-splash), which verifies the
-// caller, drops to the _splash service account, scrubs the environment and
-// execs the real engine — so the server process runs jailed (pf blocks all
-// its non-loopback traffic) from the moment it starts. The CLI process is
-// replaced by the engine: Ctrl-C in the terminal stops the server.
+//
+// By default the server starts BACKGROUNDED as a launchd job
+// (com.aegir.serve) registered by the root daemon: it survives your
+// terminal closing, logs to /var/log/aegir/serve.log, and is stopped with
+// `aegir serve stop`. The job runs the setuid launcher, which verifies the
+// caller, drops to _splash and execs the engine — so the server runs
+// jailed (pf blocks all non-loopback traffic) from the moment it starts.
+//
+// `--foreground` instead execs the launcher directly, replacing the CLI
+// process, so the engine's output stays in your terminal and Ctrl-C stops
+// it — useful for debugging.
 //
 // The model must already be installed in the locked store via
 // `aegir update model REPO` (the broker lays it out as a standard HF hub
-// cache). Serving is offline: HF_HUB_OFFLINE=1 and --offline are set, and
-// the pf jail would block any network attempt regardless.
+// cache and auto-installs the family's DFlash2 draft). Serving is offline:
+// HF_HUB_OFFLINE=1 and --offline are set, and the pf jail would block any
+// network attempt regardless. A pre-flight check reports a missing model
+// or draft with the exact install command before anything starts.
 //
 // Part of the aegir user CLI. Foundation + Darwin only, macOS only.
 
@@ -21,16 +29,20 @@ import AegirCore
 import Darwin
 
 enum Serve {
-    /// aegir serve --model OWNER/REPO [--revision REV] [--port N] [--api-key KEY]
-    ///             [-- EXTRA_SPLASH_ARGS...]
-    ///
-    /// aegir-owned options are parsed anywhere before `--`; everything after
-    /// `--` (and any unrecognized arguments) pass through to `splash serve`.
+    /// aegir serve [--foreground] --model OWNER/REPO [--revision REV]
+    ///             [--port N] [--api-key KEY] [-- EXTRA_SPLASH_ARGS...]
+    /// aegir serve stop
     static func run(_ args: [String]) throws {
+        if args.first == "stop" {
+            try stop()
+            return
+        }
+
         var model: String?
         var revision: String?
         var port: Int?
         var apiKey: String?
+        var foreground = false
         var passthrough: [String] = []
 
         var i = 0
@@ -70,6 +82,8 @@ enum Serve {
                 apiKey = args[i]
             } else if arg.hasPrefix("--api-key=") {
                 apiKey = String(arg.dropFirst("--api-key=".count))
+            } else if arg == "--foreground" || arg == "-f" {
+                foreground = true
             } else if arg == "--help" || arg == "-h" {
                 printServeUsage()
                 return
@@ -93,8 +107,70 @@ enum Serve {
         // Best-effort: if the daemon is unreachable, skip the check.
         try preflight(model: model)
 
-        // Port: explicit, or the first free loopback port from 8000 up.
-        let chosenPort = port ?? firstFreePort(startingAt: 8000)
+        if foreground {
+            try runForeground(model: model, revision: revision, port: port,
+                              apiKey: apiKey, passthrough: passthrough)
+        } else {
+            try runBackground(model: model, revision: revision, port: port,
+                              apiKey: apiKey, passthrough: passthrough)
+        }
+    }
+
+    // MARK: - Background (default)
+
+    /// Ask the daemon to register and bootstrap the launchd job.
+    private static func runBackground(model: String, revision: String?, port: Int?,
+                                      apiKey: String?, passthrough: [String]) throws {
+        struct StartPayload: Decodable {
+            var model: String?
+            var port: Int?
+            var apiKey: String?
+            var logPath: String?
+            var label: String?
+        }
+        let request = AegirRequest(cmd: .serveStart, repo: model, revision: revision,
+                                   port: port,
+                                   args: passthrough.isEmpty ? nil : passthrough,
+                                   apiKey: apiKey)
+        let response = try SocketClient(path: AegirPaths.controlSocket, timeoutSeconds: 30).send(request)
+        guard let data = try checkResponse(response) else {
+            throw DaemonError(message: "daemon returned an empty serve.start payload")
+        }
+        guard let payload = try? decodePayload(StartPayload.self, from: data) else {
+            printRawJSON(data)
+            return
+        }
+        let chosenPort = payload.port ?? port ?? 8000
+        print("""
+        aegir serve — Splash inside the pf jail (background)
+          model:    \(payload.model ?? model)\(revision.map { " @ \($0)" } ?? "")
+          endpoint: http://127.0.0.1:\(chosenPort)/v1
+          api key:  \(payload.apiKey ?? apiKey ?? "(see plist)")
+          store:    \(AegirPaths.modelsDir) (offline)
+          jail:     process runs as _splash; pf blocks all non-loopback traffic
+          job:      launchd \(payload.label ?? AegirPaths.serveLabel) — survives this terminal
+          logs:     sudo aegir logs --file serve.log
+          stop:     aegir serve stop
+
+        """)
+    }
+
+    /// `aegir serve stop` — boot out the launchd job via the daemon.
+    private static func stop() throws {
+        let response = try SocketClient(path: AegirPaths.controlSocket, timeoutSeconds: 30)
+            .send(AegirRequest(cmd: .serveStop))
+        _ = try checkResponse(response)
+        print("server stopped (launchd \(AegirPaths.serveLabel) booted out)")
+    }
+
+    // MARK: - Foreground (--foreground)
+
+    /// Exec the launcher directly: this process is replaced by the engine
+    /// (via the launcher's own exec), so output stays in the terminal and
+    /// Ctrl-C reaches the server.
+    private static func runForeground(model: String, revision: String?, port: Int?,
+                                      apiKey: String?, passthrough: [String]) throws {
+        let chosenPort = port ?? AegirUtil.firstFreeLoopbackPort(startingAt: 8000)
         guard let chosenPort else {
             throw DaemonError(message: "no free loopback port found from 8000 up; pass --port explicitly")
         }
@@ -109,7 +185,7 @@ enum Serve {
         } else if let envKey = ProcessInfo.processInfo.environment["SPLASH_API_KEY"], !envKey.isEmpty {
             key = envKey
         } else {
-            key = randomHex(bytes: 24)
+            key = AegirUtil.randomHex(bytes: 24)
         }
 
         // Point the engine at the locked model store (HF hub cache layout)
@@ -120,7 +196,7 @@ enum Serve {
         setenv("SPLASH_API_KEY", key, 1)
 
         print("""
-        aegir serve — Splash inside the pf jail
+        aegir serve — Splash inside the pf jail (foreground)
           model:    \(model)\(revision.map { " @ \($0)" } ?? "")
           endpoint: http://127.0.0.1:\(chosenPort)/v1
           api key:  \(key)
@@ -158,6 +234,8 @@ enum Serve {
         Output.err("aegir: exec of \(AegirPaths.launcherBinary) failed: \(String(cString: strerror(errno))) (rc=\(rc))")
         throw ReportedError()
     }
+
+    // MARK: - Pre-flight
 
     /// Pre-flight the locked store before launching: the model (and its
     /// DFlash2 draft, when the family is known) must be installed, or the
@@ -199,52 +277,29 @@ enum Serve {
         return []
     }
 
-    /// First TCP port at or after `start` that can be bound on loopback.
-    private static func firstFreePort(startingAt start: Int) -> Int? {
-        for candidate in start..<min(start + 200, 65536) {
-            let fd = socket(AF_INET, SOCK_STREAM, 0)
-            guard fd >= 0 else { return nil }
-            var addr = sockaddr_in()
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = in_port_t(candidate).bigEndian
-            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-            let bindRC = withUnsafePointer(to: &addr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-            close(fd)
-            if bindRC == 0 { return candidate }
-        }
-        return nil
-    }
-
-    private static func randomHex(bytes count: Int) -> String {
-        var buffer = [UInt8](repeating: 0, count: count)
-        let fd = open("/dev/urandom", O_RDONLY)
-        guard fd >= 0 else { return "aegir-default-key" }
-        defer { close(fd) }
-        let n = read(fd, &buffer, count)
-        guard n == count else { return "aegir-default-key" }
-        return buffer.map { String(format: "%02x", $0) }.joined()
-    }
+    // MARK: - Usage
 
     private static func printServeUsage() {
         print("""
         aegir serve — run and serve Splash natively, inside the pf jail
 
-        usage: aegir serve --model OWNER/REPO [options] [-- EXTRA_SPLASH_ARGS...]
+        usage: aegir serve [--foreground] --model OWNER/REPO [options] [-- EXTRA_SPLASH_ARGS...]
+               aegir serve stop
 
         options:
           --model, -m OWNER/REPO   model to serve (install first: aegir update model OWNER/REPO)
           --revision, -r REV       model revision (default: the repo default branch)
           --port, -p N             loopback port (default: first free from 8000)
-          --api-key, -k KEY        API key (default: SPLASH_API_KEY env, else generated and printed)
+          --api-key, -k KEY        API key (default: generated and printed)
+          --foreground, -f         run in this terminal instead of as a background
+                                   launchd job (output stays here; Ctrl-C stops)
           --                       everything after this passes through to splash serve
 
-        The server binds 127.0.0.1 only, runs as _splash with all non-loopback
-        traffic blocked by pf, and resolves the model offline from the locked
-        store at /var/db/aegir/models. Ctrl-C stops the server.
+        Default (background): the daemon registers a launchd job
+        (com.aegir.serve) that runs the launcher, which drops to _splash and
+        execs the engine — jailed, loopback-only, offline model resolution
+        from /var/db/aegir/models. Logs: sudo aegir logs --file serve.log
+        Stop: aegir serve stop
         """)
     }
 }

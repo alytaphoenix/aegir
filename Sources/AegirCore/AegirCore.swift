@@ -34,6 +34,12 @@ public enum AegirPaths {
     public static let statsSocket = "\(runDir)/stats.sock"
     public static let controlSocket = "\(runDir)/control.sock"
 
+    /// Background serving: launchd job registered by aegird.
+    public static let serveLabel = "com.aegir.serve"
+    public static let serveDir = "\(dbDir)/serve"
+    public static let servePlist = "\(serveDir)/\(serveLabel).plist"
+    public static let serveLog = "\(logDir)/serve.log"
+
     public static let launchdPlist = "/Library/LaunchDaemons/com.aegir.daemon.plist"
     public static let pfConf = "/etc/pf.conf"
 
@@ -43,6 +49,118 @@ public enum AegirPaths {
 
     /// The engine binary the launcher execs (through the root-owned `current` symlink).
     public static let engineBinary = "\(currentEngineSymlink)/splash"
+}
+
+// MARK: - Shared utilities
+
+public enum AegirUtil {
+    /// Random hex string from /dev/urandom (API keys).
+    public static func randomHex(bytes count: Int) -> String {
+        var buffer = [UInt8](repeating: 0, count: count)
+        let fd = open("/dev/urandom", O_RDONLY)
+        guard fd >= 0 else { return "aegir-default-key" }
+        defer { close(fd) }
+        let n = read(fd, &buffer, count)
+        guard n == count else { return "aegir-default-key" }
+        return buffer.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// First TCP port at or after `start` that can be bound on loopback.
+    public static func firstFreeLoopbackPort(startingAt start: Int) -> Int? {
+        for candidate in start..<min(start + 200, 65536) {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { return nil }
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = in_port_t(candidate).bigEndian
+            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            let bindRC = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            close(fd)
+            if bindRC == 0 { return candidate }
+        }
+        return nil
+    }
+
+    /// Hub repo name rules: `owner/name`, alnum plus - _ . per part,
+    /// no leading "/", no ".." (path-traversal rejection).
+    public static func isValidRepoName(_ repo: String) -> Bool {
+        guard !repo.isEmpty, !repo.hasPrefix("/"), !repo.contains("..") else { return false }
+        let allowed = CharacterSet(charactersIn:
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
+        let parts = repo.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        return parts.allSatisfy { part in
+            !part.isEmpty && part.unicodeScalars.allSatisfy { allowed.contains($0) }
+        }
+    }
+}
+
+// MARK: - Background serve plist
+
+/// Builds the launchd plist for a background `aegir serve` job. Pure
+/// function so it is unit-testable without root. The job runs the setuid
+/// launcher as root (the launcher's caller check allows uid 0) and the
+/// launcher drops to _splash itself, keeping the verification chain intact.
+public enum ServePlist {
+    public static func xmlEscape(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
+    /// - Parameters:
+    ///   - label: launchd label (com.aegir.serve)
+    ///   - programArguments: launcher path + `serve` args
+    ///   - environment: extra environment (HF_HUB_CACHE, SPLASH_API_KEY, ...)
+    ///   - stdoutPath: where the engine's stdout/stderr go
+    ///   - workingDirectory: cwd for the job
+    public static func build(label: String, programArguments: [String],
+                             environment: [String: String], stdoutPath: String,
+                             workingDirectory: String) -> String {
+        let argsXML = programArguments.map { "        <string>\(xmlEscape($0))</string>" }.joined(separator: "\n")
+        let envKeys = environment.keys.sorted()
+        let envXML = envKeys.map { k in
+            "        <key>\(xmlEscape(k))</key>\n        <string>\(xmlEscape(environment[k]!))</string>"
+        }.joined(separator: "\n")
+        return """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>Label</key>
+            <string>\(xmlEscape(label))</string>
+            <key>ProgramArguments</key>
+            <array>
+        \(argsXML)
+            </array>
+            <key>EnvironmentVariables</key>
+            <dict>
+        \(envXML)
+            </dict>
+            <key>WorkingDirectory</key>
+            <string>\(xmlEscape(workingDirectory))</string>
+            <key>StandardOutPath</key>
+            <string>\(xmlEscape(stdoutPath))</string>
+            <key>StandardErrorPath</key>
+            <string>\(xmlEscape(stdoutPath))</string>
+            <key>RunAtLoad</key>
+            <true/>
+            <key>KeepAlive</key>
+            <false/>
+            <key>Umask</key>
+            <integer>27</integer>
+            <key>ProcessType</key>
+            <string>Background</string>
+        </dict>
+        </plist>
+
+        """
+    }
 }
 
 // MARK: - DFlash2 draft pairing
@@ -83,12 +201,14 @@ public enum AegirCommand: String, Codable, Sendable {
     case updateEngine = "update.engine"
     case updateModel = "update.model"
     case modelsList = "models.list"
+    case serveStart = "serve.start"
+    case serveStop = "serve.stop"
 
     /// Commands that change system state and therefore require the peer to be
     /// root or the registered owner uid on the control socket.
     public var isMutating: Bool {
         switch self {
-        case .jailSet, .jailTest, .updateEngine, .updateModel: true
+        case .jailSet, .jailTest, .updateEngine, .updateModel, .serveStart, .serveStop: true
         case .ping, .stats, .updateCheck, .modelsList: false
         }
     }
@@ -113,10 +233,17 @@ public struct AegirRequest: Codable, Sendable {
     public var allowUnpinned: Bool?
     /// update.model: skip auto-installing the family's DFlash2 draft.
     public var noDraft: Bool?
+    /// serve.start: loopback port (nil = daemon picks a free one).
+    public var port: Int?
+    /// serve.start: extra arguments passed through to `splash serve`.
+    public var args: [String]?
+    /// serve.start: API key (nil = daemon generates one).
+    public var apiKey: String?
 
     public init(cmd: AegirCommand, on: Bool? = nil, version: String? = nil,
                 repo: String? = nil, revision: String? = nil, allowUnpinned: Bool? = nil,
-                noDraft: Bool? = nil) {
+                noDraft: Bool? = nil, port: Int? = nil, args: [String]? = nil,
+                apiKey: String? = nil) {
         self.cmd = cmd
         self.on = on
         self.version = version
@@ -124,6 +251,9 @@ public struct AegirRequest: Codable, Sendable {
         self.revision = revision
         self.allowUnpinned = allowUnpinned
         self.noDraft = noDraft
+        self.port = port
+        self.args = args
+        self.apiKey = apiKey
     }
 
     public func encodedLine() throws -> String {

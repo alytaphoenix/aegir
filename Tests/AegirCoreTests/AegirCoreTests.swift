@@ -252,6 +252,62 @@ final class DraftModelsTests: XCTestCase {
     }
 }
 
+final class ServePlistTests: XCTestCase {
+    func testBuildsValidStructure() {
+        let plist = ServePlist.build(label: "com.aegir.serve",
+                                     programArguments: ["/Library/Aegir/bin/aegir-splash", "serve", "--model", "a/b"],
+                                     environment: ["SPLASH_API_KEY": "secret", "HF_HUB_OFFLINE": "1"],
+                                     stdoutPath: "/var/log/aegir/serve.log",
+                                     workingDirectory: "/var/db/aegir/home")
+        XCTAssertTrue(plist.contains("<key>Label</key>"))
+        XCTAssertTrue(plist.contains("<string>com.aegir.serve</string>"))
+        XCTAssertTrue(plist.contains("<string>/Library/Aegir/bin/aegir-splash</string>"))
+        XCTAssertTrue(plist.contains("<key>SPLASH_API_KEY</key>"))
+        XCTAssertTrue(plist.contains("<string>secret</string>"))
+        XCTAssertTrue(plist.contains("<key>RunAtLoad</key>"))
+        XCTAssertTrue(plist.contains("<key>KeepAlive</key>"))
+        // Environment keys are sorted for deterministic output.
+        let hfIdx = plist.range(of: "HF_HUB_OFFLINE")!.lowerBound
+        let splashIdx = plist.range(of: "SPLASH_API_KEY")!.lowerBound
+        XCTAssertLessThan(hfIdx, splashIdx)
+    }
+
+    func testXMLEscaping() {
+        XCTAssertEqual(ServePlist.xmlEscape("a&b<c>d\"e"), "a&amp;b&lt;c&gt;d&quot;e")
+        let plist = ServePlist.build(label: "L", programArguments: ["x", "--foo=a&b"],
+                                     environment: [:], stdoutPath: "/tmp/x", workingDirectory: "/")
+        XCTAssertTrue(plist.contains("--foo=a&amp;b"))
+        XCTAssertFalse(plist.contains("--foo=a&b<"))
+    }
+}
+
+final class AegirUtilTests: XCTestCase {
+    func testRandomHexLength() {
+        let key = AegirUtil.randomHex(bytes: 24)
+        XCTAssertEqual(key.count, 48)
+        XCTAssertTrue(key.allSatisfy { $0.isHexDigit })
+        XCTAssertNotEqual(key, AegirUtil.randomHex(bytes: 24))
+    }
+
+    func testRepoValidation() {
+        XCTAssertTrue(AegirUtil.isValidRepoName("mlx-community/Qwen3.8-27B-4bit"))
+        XCTAssertTrue(AegirUtil.isValidRepoName("incoai/Qwen3.8-27B-DFlash2"))
+        XCTAssertFalse(AegirUtil.isValidRepoName("../etc/passwd"))
+        XCTAssertFalse(AegirUtil.isValidRepoName("/absolute"))
+        XCTAssertFalse(AegirUtil.isValidRepoName("noowner"))
+        XCTAssertFalse(AegirUtil.isValidRepoName("a/b/c"))
+        XCTAssertFalse(AegirUtil.isValidRepoName("a/b d"))
+        XCTAssertFalse(AegirUtil.isValidRepoName(""))
+    }
+
+    func testFirstFreeLoopbackPort() {
+        // Port 1 requires root to bind; high ports should be free.
+        let port = AegirUtil.firstFreeLoopbackPort(startingAt: 58_000)
+        XCTAssertNotNil(port)
+        XCTAssertGreaterThanOrEqual(port ?? 0, 58_000)
+    }
+}
+
 final class PathsTests: XCTestCase {
     func testSocketPathsAreShortEnough() {
         // sockaddr_un.sun_path is 104 bytes on macOS.

@@ -693,10 +693,12 @@ enum Commands {
                                                 the family's DFlash2 draft is auto-installed
                                                 too (small) unless --no-draft is passed
           models list                           table of installed models
-          serve --model REPO [--port N] [--revision REV] [--api-key KEY] [-- EXTRA...]
-                                                run and serve Splash natively inside the jail
-                                                (binds 127.0.0.1, runs as _splash, offline model
-                                                resolution from the locked store; Ctrl-C stops)
+          serve [--foreground] --model REPO [--port N] [--revision REV] [--api-key KEY] [-- EXTRA...]
+                                                run and serve Splash natively inside the jail;
+                                                default: background launchd job (logs via
+                                                `sudo aegir logs --file serve.log`);
+                                                --foreground keeps output in this terminal
+          serve stop                            stop the background server
           ping                                  daemon version and uptime
           version                               print the aegir version
           help                                  show this help

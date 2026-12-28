@@ -68,7 +68,15 @@ aegir update model mlx-community/Qwen3.8-27B-4bit
 aegir serve --model mlx-community/Qwen3.8-27B-4bit
 ```
 
-`aegir serve` execs the setuid launcher, which drops to `_splash` and starts `splash serve` **inside the jail**: the server binds `127.0.0.1` only, resolves the model offline from the locked store, and pf blocks all its non-loopback traffic. It prints the endpoint and a generated API key; Ctrl-C stops the server. All `splash serve` options pass through after `--` (e.g. `aegir serve --model OWNER/REPO -- --max-context 64K`).
+`aegir serve` starts the server **in the background** as a launchd job (`com.aegir.serve`) registered by the root daemon: it survives your terminal closing, and the job runs the setuid launcher, which drops to `_splash` and starts `splash serve` **inside the jail** — loopback-only bind, offline model resolution from the locked store, pf blocking all non-loopback traffic. It prints the endpoint and a generated API key. Engine output goes to `/var/log/aegir/serve.log`.
+
+```bash
+aegir serve stop                                # stop the background server
+sudo aegir logs --file serve.log                # watch the engine's output
+aegir serve --foreground --model OWNER/REPO     # or run in your terminal (Ctrl-C stops)
+```
+
+All `splash serve` options pass through after `--` (e.g. `aegir serve --model OWNER/REPO -- --max-context 64K`).
 
 Talk to it with any OpenAI-compatible client:
 
