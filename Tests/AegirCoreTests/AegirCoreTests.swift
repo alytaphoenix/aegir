@@ -148,6 +148,42 @@ final class PFRulesTests: XCTestCase {
         XCTAssertTrue(PFRules.parseRuleStats("no rules here").isEmpty)
     }
 
+    /// The exact output macOS 27 pfctl produces for our anchor (captured
+    /// live): no "@N" prefix, normalized rules, ALTQ noise lines.
+    func testParseMacOSRuleStats() {
+        let sample = """
+        No ALTQ support in kernel
+        ALTQ related functions disabled
+        block drop out proto tcp all user = 400
+          [ Evaluations: 1555      Packets: 5         Bytes: 320         States: 0     ]
+          [ Inserted: uid 0 pid 46345 ]
+        block drop out proto udp all user = 400
+          [ Evaluations: 583       Packets: 0         Bytes: 0           States: 0     ]
+          [ Inserted: uid 0 pid 46345 ]
+        pass out on lo0 proto tcp all user = 400 flags S/SA keep state
+          [ Evaluations: 583       Packets: 2         Bytes: 104         States: 1     ]
+          [ Inserted: uid 0 pid 46345 ]
+        pass out on lo0 proto udp all user = 400 keep state
+          [ Evaluations: 6         Packets: 0         Bytes: 0           States: 0     ]
+          [ Inserted: uid 0 pid 46345 ]
+        """
+        let rules = PFRules.parseRuleStats(sample)
+        XCTAssertEqual(rules.count, 4)
+        XCTAssertEqual(rules[0].rule, "block drop out proto tcp all user = 400")
+        XCTAssertEqual(rules[0].evaluations, 1555)
+        XCTAssertEqual(rules[0].packets, 5)
+        XCTAssertEqual(rules[0].bytes, 320)
+        XCTAssertEqual(rules[1].rule, "block drop out proto udp all user = 400")
+        XCTAssertEqual(rules[1].packets, 0)
+        XCTAssertEqual(rules[2].rule, "pass out on lo0 proto tcp all user = 400 flags S/SA keep state")
+        XCTAssertEqual(rules[2].packets, 2)
+        XCTAssertEqual(rules[2].bytes, 104)
+        XCTAssertEqual(rules[3].rule, "pass out on lo0 proto udp all user = 400 keep state")
+        // The block-rule packet sum the jail test delta uses.
+        let blocked = rules.filter { $0.rule.hasPrefix("block") }.reduce(0) { $0 + $1.packets }
+        XCTAssertEqual(blocked, 5)
+    }
+
     func testParseRuleStatsAccumulatesCounterLines() {
         // Some pfctl versions split counters across multiple bracket lines.
         let sample = """

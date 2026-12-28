@@ -367,13 +367,23 @@ public enum PFRules {
 
     """
 
-    /// Parse `pfctl -a <anchor> -v -s Rules` output into per-rule counters.
+    /// Parse `pfctl -a <anchor> -v -s rules` output into per-rule counters.
     ///
-    /// Output looks like:
-    ///   @0 block out from user _splash to any
-    ///     [ Evaluations: 12        Packets: 4         Bytes: 533         States: 0     ]
-    ///     [ Inserted: 1          States Creations: 0                                 ]
+    /// Two formats are supported:
+    /// - macOS: rules print WITHOUT a rule-number prefix, pf normalizes them
+    ///   ("block" -> "block drop", proto lists split into one rule per
+    ///   protocol, user names resolved to "user = <uid>"), and noise lines
+    ///   like "No ALTQ support in kernel" may appear:
+    ///     block drop out proto tcp all user = 400
+    ///       [ Evaluations: 1555   Packets: 5   Bytes: 320   States: 0 ]
+    ///       [ Inserted: uid 0 pid 46345 ]
+    /// - OpenBSD: rules carry an "@N " prefix.
+    ///
+    /// Lines that are not counter lines ("[ ... ]") and do not start with a
+    /// rule action keyword are treated as noise and ignored.
     public static func parseRuleStats(_ pfctlOutput: String) -> [RuleStat] {
+        let actionKeywords: Set<String> = ["pass", "block", "match", "anchor",
+                                           "scrub", "nat", "rdr", "antispoof"]
         var result: [RuleStat] = []
         var currentRule: String?
         var evals = 0, packets = 0, bytes = 0
@@ -387,17 +397,26 @@ public enum PFRules {
 
         for rawLine in pfctlOutput.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("@") {
-                flush()
-                // "@0 block out from user _splash to any" -> strip the "@N " prefix
-                if let space = line.firstIndex(of: " ") {
-                    currentRule = String(line[line.index(after: space)...])
+            if line.isEmpty { continue }
+            if line.hasPrefix("[") {
+                if currentRule != nil {
+                    evals += extractInt(line, key: "Evaluations:")
+                    packets += extractInt(line, key: "Packets:")
+                    bytes += extractInt(line, key: "Bytes:")
                 }
-            } else if line.hasPrefix("[") && currentRule != nil {
-                evals += extractInt(line, key: "Evaluations:")
-                packets += extractInt(line, key: "Packets:")
-                bytes += extractInt(line, key: "Bytes:")
+                continue
             }
+            // Strip an OpenBSD-style "@N " rule-number prefix if present.
+            var ruleLine = line
+            if line.hasPrefix("@"), let space = line.firstIndex(of: " ") {
+                ruleLine = String(line[line.index(after: space)...])
+            }
+            let firstWord = ruleLine.split(separator: " ", maxSplits: 1).first.map(String.init) ?? ""
+            if actionKeywords.contains(firstWord) {
+                flush()
+                currentRule = ruleLine
+            }
+            // Anything else is noise (ALTQ warnings, etc.) — ignore.
         }
         flush()
         return result

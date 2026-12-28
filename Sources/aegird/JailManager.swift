@@ -234,7 +234,7 @@ public final class JailManager: @unchecked Sendable {
         let result = pfctl(["-a", AegirPaths.pfAnchor, "-v", "-s", "rules"])
         guard result.exitCode == 0 else { return nil }
         return PFRules.parseRuleStats(result.stdout)
-            .filter { $0.rule.contains("block out") }
+            .filter { $0.rule.hasPrefix("block") }
             .reduce(0) { $0 + $1.packets }
     }
 
