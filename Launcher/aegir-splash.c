@@ -32,6 +32,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <pwd.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -267,6 +268,8 @@ int main(int argc, char **argv)
     struct passwd *pw;
     uid_t service_uid;
     gid_t service_gid;
+    char service_home[PATH_MAX];
+    char caller_cwd[PATH_MAX];
     char **envp;
     char **engine_argv;
     int i;
@@ -296,6 +299,14 @@ int main(int argc, char **argv)
     service_gid = pw->pw_gid;
     if (service_uid == 0)
         die(SERVICE_USER " must not have uid 0");
+    /* Copy the home directory out of the static struct passwd too. */
+    strncpy(service_home, pw->pw_dir, sizeof(service_home) - 1);
+    service_home[sizeof(service_home) - 1] = '\0';
+
+    /* Capture the caller's cwd while we can still read it; after the
+     * privilege drop it may be inaccessible (see step 6b). */
+    if (getcwd(caller_cwd, sizeof(caller_cwd)) == NULL)
+        caller_cwd[0] = '\0';
 
     /* 3. Verify the engine binary before anything is exec'd. */
     verify_engine();
@@ -311,6 +322,19 @@ int main(int argc, char **argv)
      * point root can never be regained — which is exactly why the exec
      * happens next, as _splash. */
     drop_privileges(service_uid, service_gid);
+
+    /* 6b. Repair the working directory. The caller's cwd is frequently
+     * inside a mode-0700 home directory, which the service account cannot
+     * enter — shells and tools that call getcwd() then print
+     * "Permission denied" warnings or fail outright (observed with
+     * `aegir-splash --version` run from the owner's home). Prefer the
+     * caller's cwd when the service account can still access it (keeps
+     * relative-path behavior), else the service home, else /. */
+    if (caller_cwd[0] != '\0' && chdir(caller_cwd) == 0) {
+        /* caller's cwd still accessible — keep it */
+    } else if (chdir(service_home) != 0) {
+        chdir("/");
+    }
 
     /* 7. Exec the real engine. argv[0] becomes "splash" so process listings
      * show the engine, not the launcher; the caller's arguments pass
