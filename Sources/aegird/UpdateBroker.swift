@@ -46,12 +46,19 @@ public struct UpdateModelResult: Codable, Sendable {
     public var revision: String
     public var files: Int
     public var bytes: Int
+    /// The DFlash2 draft auto-installed alongside the model, if any.
+    public var draft: String?
+    /// Why the draft was not auto-installed, if it should have been.
+    public var draftError: String?
 
-    public init(repo: String, revision: String, files: Int, bytes: Int) {
+    public init(repo: String, revision: String, files: Int, bytes: Int,
+                draft: String? = nil, draftError: String? = nil) {
         self.repo = repo
         self.revision = revision
         self.files = files
         self.bytes = bytes
+        self.draft = draft
+        self.draftError = draftError
     }
 }
 
@@ -230,7 +237,8 @@ public final class UpdateBroker: @unchecked Sendable {
 
     // MARK: - update.model
 
-    public func updateModel(repo: String, revision requestedRevision: String?) throws -> JSONValue {
+    public func updateModel(repo: String, revision requestedRevision: String?,
+                            includeDraft: Bool = true) throws -> JSONValue {
         try validateRepo(repo)
         let revision = (requestedRevision?.isEmpty == false) ? requestedRevision! : "main"
         logger.broker("update.model: repo=\(repo) revision=\(revision)")
@@ -353,8 +361,40 @@ public final class UpdateBroker: @unchecked Sendable {
         }
 
         logger.broker("update.model: installed \(repo)@\(revision) — \(files.count) files, \(totalBytes) bytes")
+
+        // 6. Auto-install the DFlash2 draft this family needs for
+        //    speculative decoding (drafts are small). Skipped when disabled,
+        //    when the family is unknown, when the draft is already installed,
+        //    or when the Hub has no such repo. A draft failure never fails
+        //    the main install — it is reported in the response instead.
+        var draftInstalled: String?
+        var draftError: String?
+        if includeDraft,
+           let draft = DraftModels.knownDraft(forRepo: repo),
+           draft.lowercased() != repo.lowercased() {
+            let alreadyInstalled = stateStore.state.models.contains {
+                $0.repo.lowercased() == draft.lowercased()
+            }
+            if alreadyInstalled {
+                logger.broker("update.model: draft \(draft) already installed; skipping")
+            } else if hubRepoExists(draft) {
+                do {
+                    _ = try updateModel(repo: draft, revision: nil, includeDraft: false)
+                    draftInstalled = draft
+                    logger.broker("update.model: auto-installed draft \(draft) for \(repo)")
+                } catch {
+                    draftError = "\(draft): \(error)"
+                    logger.broker("update.model: WARNING draft \(draft) install failed: \(error)")
+                }
+            } else {
+                logger.broker("update.model: Hub has no repo \(draft); skipping draft auto-install")
+            }
+        }
+
         return try jsonValue(UpdateModelResult(repo: repo, revision: revision,
-                                               files: files.count, bytes: totalBytes))
+                                               files: files.count, bytes: totalBytes,
+                                               draft: draftInstalled,
+                                               draftError: draftError))
     }
 
     // MARK: - GitHub helpers
@@ -500,6 +540,18 @@ public final class UpdateBroker: @unchecked Sendable {
             }
         } else {
             chmod(root, fileMode)
+        }
+    }
+
+    /// True when the Hub has a repo with this exact name (used to verify a
+    /// derived draft repo exists before auto-installing it).
+    private func hubRepoExists(_ repo: String) -> Bool {
+        guard let url = URL(string: "\(huggingFace)/api/models/\(repo)") else { return false }
+        do {
+            let (_, status) = try httpRequest(url: url, timeout: 30)
+            return status == 200
+        } catch {
+            return false
         }
     }
 

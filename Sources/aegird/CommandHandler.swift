@@ -182,7 +182,8 @@ public final class CommandHandler: @unchecked Sendable {
                 return .failure(AegirDaemonError.badRequest("update.model requires the 'repo' field"))
             }
             return Result {
-                try context.updateBroker.updateModel(repo: repo, revision: request.revision)
+                try context.updateBroker.updateModel(repo: repo, revision: request.revision,
+                                                     includeDraft: !(request.noDraft ?? false))
             }
         }
     }

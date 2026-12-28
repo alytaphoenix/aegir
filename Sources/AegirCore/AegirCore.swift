@@ -45,6 +45,32 @@ public enum AegirPaths {
     public static let engineBinary = "\(currentEngineSymlink)/splash"
 }
 
+// MARK: - DFlash2 draft pairing
+
+/// Splash pairs each supported model family with a DFlash2 speculative-
+/// decoding draft (per Splash's documentation). Serving offline requires
+/// the draft to be installed in the store too, so aegir uses this table to
+/// auto-install it during `aegir update model` and to pre-flight
+/// `aegir serve`.
+public enum DraftModels {
+    /// The DFlash2 draft repo Splash auto-selects for `repo`, or nil when
+    /// the family is unknown. Matching is substring-based on the repo name
+    /// (lowercased) so quantized variants (mlx-community/Qwen3.8-27B-4bit,
+    /// unsloth/...-GGUF, ...) map to the same family draft. Most specific
+    /// families are checked first.
+    public static func knownDraft(forRepo repo: String) -> String? {
+        let name = repo.lowercased()
+        if name.contains("qwen3.8-flash-next") { return "incoai/Qwen3.8-Flash-Next-DFlash2" }
+        if name.contains("qwen3.6-35b-a3b") { return "incoai/Qwen3.6-35B-A3B-DFlash2" }
+        if name.contains("qwen3.5-122b") || name.contains("ornith-1.5-122b") {
+            return "incoai/Ornith-1.5-122B-DFlash2"
+        }
+        if name.contains("qwen3.8-27b") { return "incoai/Qwen3.8-27B-DFlash2" }
+        if name.contains("flint") { return "incoai/Flint-DFlash2" }
+        return nil
+    }
+}
+
 // MARK: - Protocol
 
 /// Commands understood by the daemon. Raw values are the wire names.
@@ -85,15 +111,19 @@ public struct AegirRequest: Codable, Sendable {
     public var repo: String?
     public var revision: String?
     public var allowUnpinned: Bool?
+    /// update.model: skip auto-installing the family's DFlash2 draft.
+    public var noDraft: Bool?
 
     public init(cmd: AegirCommand, on: Bool? = nil, version: String? = nil,
-                repo: String? = nil, revision: String? = nil, allowUnpinned: Bool? = nil) {
+                repo: String? = nil, revision: String? = nil, allowUnpinned: Bool? = nil,
+                noDraft: Bool? = nil) {
         self.cmd = cmd
         self.on = on
         self.version = version
         self.repo = repo
         self.revision = revision
         self.allowUnpinned = allowUnpinned
+        self.noDraft = noDraft
     }
 
     public func encodedLine() throws -> String {

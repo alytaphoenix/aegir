@@ -87,6 +87,12 @@ enum Serve {
             throw UsageError(message: "port must be 1...65535")
         }
 
+        // Pre-flight: fail fast with an actionable message when the model
+        // (or its DFlash2 draft) is missing from the locked store, instead
+        // of letting the engine fail with a cryptic resolution error.
+        // Best-effort: if the daemon is unreachable, skip the check.
+        try preflight(model: model)
+
         // Port: explicit, or the first free loopback port from 8000 up.
         let chosenPort = port ?? firstFreePort(startingAt: 8000)
         guard let chosenPort else {
@@ -151,6 +157,46 @@ enum Serve {
         // Only reached on exec failure.
         Output.err("aegir: exec of \(AegirPaths.launcherBinary) failed: \(String(cString: strerror(errno))) (rc=\(rc))")
         throw ReportedError()
+    }
+
+    /// Pre-flight the locked store before launching: the model (and its
+    /// DFlash2 draft, when the family is known) must be installed, or the
+    /// engine would fail later with a cryptic resolution error. Best-effort:
+    /// when the daemon is unreachable the check is skipped.
+    private static func preflight(model: String) throws {
+        guard let installed = try? fetchInstalledRepos() else { return }
+        // GGUF variants are written repo:variant; the store records the repo.
+        let baseRepo = model.split(separator: ":", maxSplits: 1).first.map(String.init) ?? model
+        let norm = { (s: String) in s.lowercased() }
+        if !installed.contains(where: { norm($0) == norm(baseRepo) }) {
+            Output.err("aegir serve: model '\(baseRepo)' is not in the locked store.")
+            Output.err("install it first: aegir update model \(baseRepo)")
+            throw ReportedError()
+        }
+        if let draft = DraftModels.knownDraft(forRepo: baseRepo),
+           norm(draft) != norm(baseRepo),
+           !installed.contains(where: { norm($0) == norm(draft) }) {
+            Output.err("aegir serve: '\(baseRepo)' needs its DFlash2 draft '\(draft)'")
+            Output.err("for speculative decoding, but the draft is not installed.")
+            Output.err("install it: aegir update model \(draft)")
+            throw ReportedError()
+        }
+    }
+
+    /// Repo names of the models recorded in the daemon state (models.list).
+    private static func fetchInstalledRepos() throws -> [String] {
+        struct ListPayload: Decodable { var models: [ModelRecord]? }
+        let response = try SocketClient(path: AegirPaths.controlSocket, timeoutSeconds: 10)
+            .send(AegirRequest(cmd: .modelsList))
+        guard let data = try checkResponse(response) else { return [] }
+        if let payload = try? decodePayload(ListPayload.self, from: data), let models = payload.models {
+            return models.map { $0.repo }
+        }
+        // Tolerate a bare array payload.
+        if case .array = data, let models = try? decodePayload([ModelRecord].self, from: data) {
+            return models.map { $0.repo }
+        }
+        return []
     }
 
     /// First TCP port at or after `start` that can be bound on loopback.

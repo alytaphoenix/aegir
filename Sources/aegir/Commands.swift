@@ -115,6 +115,8 @@ private struct UpdateModelPayload: Decodable {
     var revision: String?
     var files: Int?
     var bytes: Int?
+    var draft: String?
+    var draftError: String?
 }
 
 private struct ModelsListPayload: Decodable {
@@ -449,11 +451,12 @@ enum Commands {
             try updateEngine(version: parsed.positionals.first,
                              allowUnpinned: parsed.flags.contains("allow-unpinned"))
         case "model":
-            let parsed = try Arguments.parse(rest, flags: [], options: ["revision"])
+            let parsed = try Arguments.parse(rest, flags: ["no-draft"], options: ["revision"])
             guard parsed.positionals.count == 1 else {
-                throw UsageError(message: "usage: aegir update model REPO [--revision REV]")
+                throw UsageError(message: "usage: aegir update model REPO [--revision REV] [--no-draft]")
             }
-            try updateModel(repo: parsed.positionals[0], revision: parsed.options["revision"])
+            try updateModel(repo: parsed.positionals[0], revision: parsed.options["revision"],
+                            noDraft: parsed.flags.contains("no-draft"))
         default:
             throw UsageError(message: "unknown update subcommand '\(subcommand)' (expected check, engine or model)")
         }
@@ -519,8 +522,9 @@ enum Commands {
     }
 
     /// aegir update model REPO [--revision REV] — control socket {cmd:update.model}.
-    static func updateModel(repo: String, revision: String?) throws {
-        let request = AegirRequest(cmd: .updateModel, repo: repo, revision: revision)
+    static func updateModel(repo: String, revision: String?, noDraft: Bool = false) throws {
+        let request = AegirRequest(cmd: .updateModel, repo: repo, revision: revision,
+                                   noDraft: noDraft ? true : nil)
         let response = try brokerClient().send(request)
         guard let data = try checkResponse(response) else {
             print("model update complete")
@@ -536,6 +540,13 @@ enum Commands {
         }
         if let bytes = payload.bytes {
             print("size: \(FormatUtils.humanBytes(bytes))")
+        }
+        if let draft = payload.draft {
+            print("also installed DFlash2 draft: \(draft) (auto-selected for this model family)")
+        }
+        if let draftError = payload.draftError {
+            Output.err("warning: DFlash2 draft not installed (\(draftError))")
+            Output.err("install it manually: aegir update model \(draftError.split(separator: ":").first ?? "")")
         }
     }
 
@@ -677,7 +688,10 @@ enum Commands {
           update engine [VERSION] [--allow-unpinned]
                                                 install an engine via the root update broker
                                                 note: unpinned installs are recorded in the audit log
-          update model REPO [--revision REV]    install a model via the root update broker
+          update model REPO [--revision REV] [--no-draft]
+                                                install a model via the root update broker;
+                                                the family's DFlash2 draft is auto-installed
+                                                too (small) unless --no-draft is passed
           models list                           table of installed models
           serve --model REPO [--port N] [--revision REV] [--api-key KEY] [-- EXTRA...]
                                                 run and serve Splash natively inside the jail

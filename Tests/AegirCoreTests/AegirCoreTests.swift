@@ -226,6 +226,32 @@ final class SemverTests: XCTestCase {
     }
 }
 
+final class DraftModelsTests: XCTestCase {
+    func testKnownFamilyMappings() {
+        XCTAssertEqual(DraftModels.knownDraft(forRepo: "mlx-community/Qwen3.8-27B-4bit"),
+                       "incoai/Qwen3.8-27B-DFlash2")
+        XCTAssertEqual(DraftModels.knownDraft(forRepo: "unsloth/Qwen3.8-27B-GGUF"),
+                       "incoai/Qwen3.8-27B-DFlash2")
+        XCTAssertEqual(DraftModels.knownDraft(forRepo: "incoai/Qwen3.8-27B-DFlash2"),
+                       "incoai/Qwen3.8-27B-DFlash2") // maps to itself; callers guard
+        XCTAssertEqual(DraftModels.knownDraft(forRepo: "mlx-community/Qwen3.8-Flash-Next-4bit"),
+                       "incoai/Qwen3.8-Flash-Next-DFlash2")
+        XCTAssertEqual(DraftModels.knownDraft(forRepo: "x/Qwen3.6-35B-A3B-4bit"),
+                       "incoai/Qwen3.6-35B-A3B-DFlash2")
+        XCTAssertEqual(DraftModels.knownDraft(forRepo: "ornith-ai/Ornith-1.5-122B-MLX-4bit"),
+                       "incoai/Ornith-1.5-122B-DFlash2")
+        XCTAssertEqual(DraftModels.knownDraft(forRepo: "x/Qwen3.5-122B-A10B-4bit"),
+                       "incoai/Ornith-1.5-122B-DFlash2")
+        XCTAssertEqual(DraftModels.knownDraft(forRepo: "unsloth/flint-GGUF"),
+                       "incoai/Flint-DFlash2")
+    }
+
+    func testUnknownFamilyReturnsNil() {
+        XCTAssertNil(DraftModels.knownDraft(forRepo: "mlx-community/Llama-3.1-8B-4bit"))
+        XCTAssertNil(DraftModels.knownDraft(forRepo: "someorg/some-model"))
+    }
+}
+
 final class PathsTests: XCTestCase {
     func testSocketPathsAreShortEnough() {
         // sockaddr_un.sun_path is 104 bytes on macOS.

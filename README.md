@@ -49,10 +49,12 @@ aegir logs                # needs sudo while the jail is on
 aegir logs --list         # log file metadata without sudo (via the stats socket)
 aegir update check        # engine + model update status
 aegir update engine       # download + verify + install the latest Splash
-aegir update model mlx-community/Qwen3.8-27B-4bit
+aegir update model mlx-community/Qwen3.8-27B-4bit   # also auto-installs its small DFlash2 draft
 aegir models list
 aegir serve --model mlx-community/Qwen3.8-27B-4bit   # run + serve inside the jail (Ctrl-C stops)
 ```
+
+`aegir update model` automatically installs the DFlash2 speculative-decoding draft your model family needs (pass `--no-draft` to skip), and `aegir serve` pre-flights the store so a missing model or draft is reported with the exact install command instead of an engine error.
 
 `AegirBar` (built as part of `swift build`) sits in the menu bar: shield icon locks when the jail is on, menu has the toggle, jail test, update check, and a live stats window. Optionally autostart it with the included `Resources/com.aegir.bar.plist` LaunchAgent.
 
