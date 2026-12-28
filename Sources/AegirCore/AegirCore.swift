@@ -53,19 +53,31 @@ public enum AegirPaths {
     public static let engineBinary = "\(currentEngineSymlink)/splash"
 }
 
-// MARK: - Jail probe wire format
+// MARK: - Jail probe checks
 
-/// Header written by the jail.test probe child before its check records.
-public struct ProbeHeader: Sendable {
-    public var status: Int32   // 0 = ok; 1...4 = setup stage that failed
-    public var count: Int32    // number of ProbeCheckRecord entries that follow
-    public init(status: Int32, count: Int32) {
-        self.status = status; self.count = count
-    }
+/// The enforcement matrix check ids, shared by the probe process (CLI
+/// `_probe`) and the daemon that evaluates the results.
+public enum ProbeCheckID: Int32, Sendable {
+    case tcpCloudflare443 = 1   // TCP 1.1.1.1:443
+    case tcpGoogleDNS53 = 2     // TCP 8.8.8.8:53
+    case tcpQuad9443 = 3        // TCP 9.9.9.9:443
+    case tcpSelfExternal = 4    // TCP to the machine's own external IPv4:80
+    case udpDNSQuery = 5        // UDP DNS query to 8.8.8.8:53, await response
+    case dnsResolveHost = 6     // getaddrinfo("example.com")
+    case loopbackRoundtrip = 7  // TCP connect + send to the daemon's listener
+    case loopbackClosedPort = 8 // TCP 127.0.0.1:9 (expect ECONNREFUSED)
+    case readLogDir = 9         // open /var/log/aegir
+    case readStateFile = 10     // open /var/db/aegir/state.json
 }
 
-/// One probe check result (per-check semantics defined in JailManager).
-public struct ProbeCheckRecord: Sendable {
+/// One probe check result, exchanged as JSON between the probe process and
+/// the daemon. Semantics of `result` per check id:
+/// - egress checks: 0 = the operation SUCCEEDED (traffic flowed — bad),
+///   nonzero = failed/blocked (good)
+/// - loopback roundtrip: 0 = connect+send succeeded, nonzero = errno
+/// - loopback closed port: the connect errno (ECONNREFUSED expected)
+/// - read checks: 0 = open succeeded, nonzero = errno (EACCES expected)
+public struct ProbeCheckRecord: Codable, Sendable {
     public var id: Int32
     public var result: Int32
     public var aux: Int32
@@ -74,64 +86,246 @@ public struct ProbeCheckRecord: Sendable {
     }
 }
 
-public enum ProbeWireError: Error, CustomStringConvertible {
-    case truncated(String)
-    case malformed(String)
-    public var description: String {
-        switch self {
-        case .truncated(let what): "truncated probe payload: \(what)"
-        case .malformed(let what): "malformed probe payload: \(what)"
+/// The network/file checks the jail probe runs. All are pure Darwin calls
+/// with no fork involved, so they are safe from any process and unit
+/// testable without root (loopback-only tests).
+public enum ProbeChecks {
+    /// Set bit `fd` in an fd_set (the __FD_SET macros are not imported into Swift).
+    private static func setFD(_ fd: Int32, in set: inout fd_set) {
+        withUnsafeMutableBytes(of: &set) { raw in
+            let words = raw.baseAddress!.assumingMemoryBound(to: Int32.self)
+            words[Int(fd / 32)] |= Int32(1) << (fd % 32)
         }
     }
-}
 
-/// Serialization for the jail.test probe pipe protocol: a fixed-size header
-/// followed by fixed-size check records (raw memory layout; both sides are
-/// the same binary family on the same machine).
-public enum ProbeWire {
-    public static let headerSize = MemoryLayout<ProbeHeader>.size
-    public static let recordSize = MemoryLayout<ProbeCheckRecord>.size
-    public static let maxRecords = 64
-
-    public static func serialize(header: ProbeHeader, records: [ProbeCheckRecord]) -> Data {
-        var data = Data()
-        var h = header
-        withUnsafeBytes(of: &h) { data.append(contentsOf: $0) }
-        for var r in records {
-            withUnsafeBytes(of: &r) { data.append(contentsOf: $0) }
-        }
-        return data
+    private static func timevalFrom(_ timeout: TimeInterval) -> timeval {
+        timeval(tv_sec: Int(timeout),
+                tv_usec: Int32((timeout - Double(Int(timeout))) * 1_000_000))
     }
 
-    public static func parse(_ data: Data) throws -> (header: ProbeHeader, records: [ProbeCheckRecord]) {
-        guard data.count >= headerSize else {
-            throw ProbeWireError.truncated("header (have \(data.count) bytes)")
-        }
-        var header = ProbeHeader(status: -1, count: 0)
-        _ = data.withUnsafeBytes { src in
-            withUnsafeMutableBytes(of: &header) { dst in
-                memcpy(dst.baseAddress!, src.baseAddress!, headerSize)
+    /// Non-blocking TCP connect with a timeout. Returns 0 on success, or
+    /// the errno that explains the failure (ETIMEDOUT on timeout).
+    public static func connectErrno(ip: String, port: UInt16, timeout: TimeInterval) -> Int32 {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return errno }
+        defer { close(fd) }
+
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(port).bigEndian
+        guard ip.withCString({ inet_pton(AF_INET, $0, &addr.sin_addr) }) == 1 else { return EINVAL }
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { return errno }
+
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        guard header.count >= 0, header.count < maxRecords else {
-            throw ProbeWireError.malformed("record count \(header.count)")
-        }
-        let expected = headerSize + Int(header.count) * recordSize
-        guard data.count >= expected else {
-            throw ProbeWireError.truncated("records (have \(data.count) bytes, need \(expected))")
-        }
-        var records: [ProbeCheckRecord] = []
-        for i in 0..<Int(header.count) {
-            var rec = ProbeCheckRecord(id: 0, result: 0, aux: 0)
-            let offset = headerSize + i * recordSize
-            _ = data.withUnsafeBytes { src in
-                withUnsafeMutableBytes(of: &rec) { dst in
-                    memcpy(dst.baseAddress!, src.baseAddress!.advanced(by: offset), recordSize)
+        if rc == 0 { return 0 }
+        let connectError = errno
+        guard connectError == EINPROGRESS else { return connectError }
+
+        var tv = timevalFrom(timeout)
+        var writeSet = fd_set()
+        setFD(fd, in: &writeSet)
+        let selRC = select(fd + 1, nil, &writeSet, nil, &tv)
+        if selRC == 0 { return ETIMEDOUT }
+        guard selRC > 0 else { return errno }
+
+        var soError: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) == 0 else { return errno }
+        return soError
+    }
+
+    /// Minimal DNS query for example.com A IN (29 bytes).
+    private static let dnsQueryExampleCom: [UInt8] = [
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03, 0x63, 0x6f, 0x6d, 0x00,
+        0x00, 0x01, 0x00, 0x01,
+    ]
+
+    /// Send a UDP DNS query and wait for a response.
+    /// Returns (result, bytesReceived): result 0 = a response arrived (egress
+    /// works — bad under the jail), ETIMEDOUT = no response (expected under
+    /// the jail), other = errno.
+    public static func udpExchange(ip: String, port: UInt16, timeout: TimeInterval) -> (Int32, Int32) {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return (errno, 0) }
+        defer { close(fd) }
+
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(port).bigEndian
+        guard ip.withCString({ inet_pton(AF_INET, $0, &addr.sin_addr) }) == 1 else { return (EINVAL, 0) }
+
+        let sent = dnsQueryExampleCom.withUnsafeBytes { buf in
+            withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    sendto(fd, buf.baseAddress!, buf.count, 0, sa,
+                           socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
-            records.append(rec)
         }
-        return (header, records)
+        guard sent >= 0 else { return (errno, 0) }
+
+        var tv = timevalFrom(timeout)
+        var readSet = fd_set()
+        setFD(fd, in: &readSet)
+        let sel = select(fd + 1, &readSet, nil, nil, &tv)
+        if sel == 0 { return (ETIMEDOUT, 0) }
+        guard sel > 0 else { return (errno, 0) }
+
+        var buf = [UInt8](repeating: 0, count: 512)
+        let n = recv(fd, &buf, buf.count, 0)
+        if n > 0 { return (0, Int32(n)) }
+        return (errno == 0 ? EIO : errno, 0)
+    }
+
+    /// Resolve a hostname. Returns (getaddrinfo rc, address count): rc 0
+    /// means resolution succeeded (egress works — bad under the jail).
+    public static func dnsResolve(host: String) -> (Int32, Int32) {
+        var hints = addrinfo()
+        hints.ai_family = AF_INET
+        var res: UnsafeMutablePointer<addrinfo>?
+        let rc = host.withCString { getaddrinfo($0, nil, &hints, &res) }
+        var count: Int32 = 0
+        if let res {
+            var cur: UnsafeMutablePointer<addrinfo>? = res
+            while let a = cur {
+                count += 1
+                cur = a.pointee.ai_next
+            }
+            freeaddrinfo(res)
+        }
+        return (rc, count)
+    }
+
+    /// Connect to a loopback listener and send "PING".
+    /// Returns 0 on success, else the errno.
+    public static func loopbackSendPing(port: UInt16, timeout: TimeInterval) -> Int32 {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return errno }
+        defer { close(fd) }
+
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(port).bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { return errno }
+
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if rc != 0 {
+            let connectError = errno
+            guard connectError == EINPROGRESS else { return connectError }
+            var tv = timevalFrom(timeout)
+            var writeSet = fd_set()
+            setFD(fd, in: &writeSet)
+            let sel = select(fd + 1, nil, &writeSet, nil, &tv)
+            if sel == 0 { return ETIMEDOUT }
+            guard sel > 0 else { return errno }
+            var soError: Int32 = 0
+            var len = socklen_t(MemoryLayout<Int32>.size)
+            guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) == 0 else { return errno }
+            guard soError == 0 else { return soError }
+        }
+
+        let ping = Array("PING".utf8)
+        let sent = ping.withUnsafeBytes { buf in write(fd, buf.baseAddress!, buf.count) }
+        return sent == 4 ? 0 : (errno == 0 ? EIO : errno)
+    }
+
+    /// open(2) a path read-only; returns 0 on success, else the errno.
+    public static func openErrno(path: String) -> Int32 {
+        let fd = path.withCString { open($0, O_RDONLY) }
+        if fd >= 0 {
+            close(fd)
+            return 0
+        }
+        return errno
+    }
+
+    /// Create a loopback TCP listener on an ephemeral port.
+    /// Returns (fd, port) or nil on failure.
+    public static func makeLoopbackListener() -> (fd: Int32, port: UInt16)? {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRC == 0, listen(fd, 4) == 0 else {
+            close(fd)
+            return nil
+        }
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let gs = withUnsafeMutablePointer(to: &bound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                getsockname(fd, sa, &len)
+            }
+        }
+        guard gs == 0 else {
+            close(fd)
+            return nil
+        }
+        return (fd, UInt16(bigEndian: bound.sin_port))
+    }
+
+    /// Accept one connection on the listener and verify the 4-byte PING
+    /// arrived. Used by the daemon (and tests) as the loopback positive
+    /// control.
+    public static func acceptAndReadPing(listenerFD: Int32, timeout: TimeInterval) -> Bool {
+        var tv = timevalFrom(timeout)
+        var readSet = fd_set()
+        setFD(listenerFD, in: &readSet)
+        let sel = select(listenerFD + 1, &readSet, nil, nil, &tv)
+        guard sel > 0 else { return false }
+        let conn = accept(listenerFD, nil, nil)
+        guard conn >= 0 else { return false }
+        defer { close(conn) }
+        var tvRecv = timevalFrom(3.0)
+        setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &tvRecv, socklen_t(MemoryLayout<timeval>.size))
+        var buf = [UInt8](repeating: 0, count: 4)
+        let n = read(conn, &buf, 4)
+        return n == 4 && buf == Array("PING".utf8)
+    }
+
+    /// The machine's primary non-loopback IPv4 address, if any. Used for
+    /// the hairpin check: even the machine's own external IP must be
+    /// unreachable for _splash — only loopback may work.
+    public static func primaryExternalIPv4() -> String? {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0 else { return nil }
+        defer { freeifaddrs(list) }
+        var cur = list
+        while let item = cur {
+            defer { cur = item.pointee.ifa_next }
+            guard let ifaAddr = item.pointee.ifa_addr else { continue }
+            let flags = item.pointee.ifa_flags
+            // IFF_UP = 0x1, IFF_LOOPBACK = 0x8, IFF_RUNNING = 0x40
+            guard (flags & 0x1) != 0, (flags & 0x40) != 0, (flags & 0x8) == 0 else { continue }
+            guard ifaAddr.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+            let sin = UnsafeRawPointer(ifaAddr).assumingMemoryBound(to: sockaddr_in.self).pointee
+            var addr = sin.sin_addr
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
+            return String(cString: buf)
+        }
+        return nil
     }
 }
 

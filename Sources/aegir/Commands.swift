@@ -194,6 +194,9 @@ enum Commands {
             try models(rest)
         case "serve":
             try Serve.run(rest)
+        case "_probe":
+            // Internal: spawned by aegird as _splash for jail.test.
+            try Probe.run(rest)
         case "ping":
             try requireNoArgs(rest, command: "ping")
             try ping()

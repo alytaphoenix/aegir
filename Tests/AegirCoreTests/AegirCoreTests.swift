@@ -1,4 +1,5 @@
 import XCTest
+import Darwin
 @testable import AegirCore
 
 final class ProtocolTests: XCTestCase {
@@ -252,52 +253,111 @@ final class DraftModelsTests: XCTestCase {
     }
 }
 
-final class ProbeWireTests: XCTestCase {
-    func testRoundTrip() throws {
-        let records = [
-            ProbeCheckRecord(id: 1, result: 60, aux: 0),
-            ProbeCheckRecord(id: 5, result: 0, aux: 29),
-            ProbeCheckRecord(id: 7, result: 0, aux: 1),
-        ]
-        let data = ProbeWire.serialize(header: ProbeHeader(status: 0, count: 3), records: records)
-        XCTAssertEqual(data.count, ProbeWire.headerSize + 3 * ProbeWire.recordSize)
-        let (header, parsed) = try ProbeWire.parse(data)
-        XCTAssertEqual(header.status, 0)
-        XCTAssertEqual(header.count, 3)
-        XCTAssertEqual(parsed.count, 3)
-        XCTAssertEqual(parsed[0].id, 1)
-        XCTAssertEqual(parsed[0].result, 60)
-        XCTAssertEqual(parsed[1].aux, 29)
-        XCTAssertEqual(parsed[2].id, 7)
-    }
-
-    func testEmptyRecords() throws {
-        let data = ProbeWire.serialize(header: ProbeHeader(status: 2, count: 0), records: [])
-        let (header, records) = try ProbeWire.parse(data)
-        XCTAssertEqual(header.status, 2)
-        XCTAssertTrue(records.isEmpty)
-    }
-
-    func testTruncatedHeader() {
-        XCTAssertThrowsError(try ProbeWire.parse(Data(repeating: 0, count: 4)))
-    }
-
-    func testTruncatedRecords() {
-        var data = ProbeWire.serialize(header: ProbeHeader(status: 0, count: 2),
-                                       records: [ProbeCheckRecord(id: 1, result: 1, aux: 1)])
-        // Header claims 2 records but only 1 follows.
-        data.removeLast(ProbeWire.recordSize)
-        XCTAssertThrowsError(try ProbeWire.parse(data))
-    }
-
-    func testAbsurdRecordCount() {
-        var data = ProbeWire.serialize(header: ProbeHeader(status: 0, count: 0), records: [])
-        // Corrupt the count field to a huge value.
-        data.withUnsafeMutableBytes { raw in
-            let ptr = raw.baseAddress!.assumingMemoryBound(to: Int32.self)
-            ptr.advanced(by: 1).pointee = 1_000_000
+final class ProbeChecksTests: XCTestCase {
+    func testConnectRefusedOnClosedLoopbackPort() {
+        // Bind an ephemeral port, close it, then connect: ECONNREFUSED.
+        guard let (fd, port) = ProbeChecks.makeLoopbackListener() else {
+            XCTFail("could not create listener"); return
         }
-        XCTAssertThrowsError(try ProbeWire.parse(data))
+        close(fd)
+        XCTAssertEqual(ProbeChecks.connectErrno(ip: "127.0.0.1", port: port, timeout: 2.0),
+                       ECONNREFUSED)
+    }
+
+    func testLoopbackRoundtrip() {
+        guard let (fd, port) = ProbeChecks.makeLoopbackListener() else {
+            XCTFail("could not create listener"); return
+        }
+        defer { close(fd) }
+        // The TCP handshake completes via the listen backlog, so connect+
+        // send succeed before accept runs; the PING waits in the backlog.
+        XCTAssertEqual(ProbeChecks.loopbackSendPing(port: port, timeout: 2.0), 0)
+        XCTAssertTrue(ProbeChecks.acceptAndReadPing(listenerFD: fd, timeout: 2.0))
+    }
+
+    func testUDPExchangeGetsResponseFromLocalResponder() {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(bindRC, 0)
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &bound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                getsockname(fd, sa, &len)
+            }
+        }
+        let port = UInt16(bigEndian: bound.sin_port)
+
+        // Responder: echo one datagram back to the sender.
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global().async {
+            var buf = [UInt8](repeating: 0, count: 512)
+            var from = sockaddr_in()
+            var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let n = withUnsafeMutablePointer(to: &from) { fptr in
+                fptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { fsa in
+                    recvfrom(fd, &buf, buf.count, 0, fsa, &fromLen)
+                }
+            }
+            if n > 0 {
+                withUnsafePointer(to: &from) { fptr in
+                    fptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { fsa in
+                        sendto(fd, buf, n, 0, fsa, fromLen)
+                    }
+                }
+            }
+            group.leave()
+        }
+        let (result, bytes) = ProbeChecks.udpExchange(ip: "127.0.0.1", port: port, timeout: 3.0)
+        XCTAssertEqual(result, 0, "local UDP responder should answer")
+        XCTAssertGreaterThan(bytes, 0)
+        XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
+    }
+
+    func testUDPExchangeNoResponder() {
+        // Closed UDP port on loopback: ICMP port unreachable, no response.
+        guard let (fd, port) = ProbeChecks.makeLoopbackListener() else {
+            XCTFail("could not create listener"); return
+        }
+        close(fd) // close the TCP listener; nothing listens on this port now
+        let (result, bytes) = ProbeChecks.udpExchange(ip: "127.0.0.1", port: port, timeout: 2.0)
+        XCTAssertNotEqual(result, 0)
+        XCTAssertEqual(bytes, 0)
+    }
+
+    func testDNSResolveLocalhost() {
+        // localhost resolves via /etc/hosts — no network needed.
+        let (rc, count) = ProbeChecks.dnsResolve(host: "localhost")
+        XCTAssertEqual(rc, 0)
+        XCTAssertGreaterThan(count, 0)
+    }
+
+    func testOpenErrno() {
+        let path = NSTemporaryDirectory() + "aegir-probe-test-\(UUID().uuidString)"
+        FileManager.default.createFile(atPath: path, contents: Data("x".utf8))
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        XCTAssertEqual(ProbeChecks.openErrno(path: path), 0)
+        chmod(path, 0o000)
+        XCTAssertEqual(ProbeChecks.openErrno(path: path), EACCES)
+        chmod(path, 0o600)
+    }
+
+    func testPrimaryExternalIPv4IsNotLoopback() {
+        if let ip = ProbeChecks.primaryExternalIPv4() {
+            XCTAssertFalse(ip.hasPrefix("127."))
+        }
+        // nil is acceptable on machines without an external IPv4.
     }
 }
 
