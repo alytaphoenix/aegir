@@ -143,6 +143,42 @@ public enum ProbeChecks {
         return soError
     }
 
+    /// Blocking connect raced against a timeout via a semaphore — uses the
+    /// same code path as nc(1) (plain blocking connect(2)), unlike
+    /// connectErrno's O_NONBLOCK + select pattern. Used to isolate whether
+    /// the non-blocking path behaves differently under the pf jail.
+    /// Returns 0 on success, the errno on failure, ETIMEDOUT on timeout.
+    /// Note: on timeout the fd is intentionally NOT closed here — the
+    /// abandoned connect thread may still be blocked on it; the probe
+    /// process exits shortly after and reclaims everything.
+    public static func connectErrnoBlocking(ip: String, port: UInt16, timeout: TimeInterval) -> Int32 {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return errno }
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(port).bigEndian
+        guard ip.withCString({ inet_pton(AF_INET, $0, &addr.sin_addr) }) == 1 else {
+            close(fd)
+            return EINVAL
+        }
+        let sem = DispatchSemaphore(value: 0)
+        var result: Int32 = -1
+        DispatchQueue.global().async {
+            let rc = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            result = rc == 0 ? 0 : errno
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + timeout) == .timedOut {
+            return ETIMEDOUT
+        }
+        close(fd)
+        return result
+    }
+
     /// Minimal DNS query for example.com A IN (29 bytes).
     private static let dnsQueryExampleCom: [UInt8] = [
         0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,

@@ -6,6 +6,13 @@
 // Process — no fork) and evaluates the records. Running it manually as
 // yourself simply measures your own connectivity; it changes nothing.
 //
+// Diagnostic flags (used to isolate a pf jail leak where some outbound
+// SYNs from the jailed user escaped the block rules while nc(1) was
+// always blocked):
+//   --sequential        run checks one at a time instead of concurrently
+//   --blocking-connects use plain blocking connect(2) (nc's code path)
+//                       instead of O_NONBLOCK + select
+//
 // Part of the aegir user CLI. Foundation + Darwin only, macOS only.
 
 import Foundation
@@ -14,9 +21,11 @@ import AegirCore
 #endif
 
 enum Probe {
-    /// aegir _probe --loopback-port N
+    /// aegir _probe --loopback-port N [--sequential] [--blocking-connects]
     static func run(_ args: [String]) throws {
         var loopbackPort: UInt16?
+        var sequential = false
+        var blockingConnects = false
         var i = 0
         while i < args.count {
             let arg = args[i]
@@ -26,6 +35,10 @@ enum Probe {
                     throw UsageError(message: "--loopback-port requires a numeric value")
                 }
                 loopbackPort = p
+            } else if arg == "--sequential" {
+                sequential = true
+            } else if arg == "--blocking-connects" {
+                blockingConnects = true
             }
             i += 1
         }
@@ -41,27 +54,29 @@ enum Probe {
             lock.unlock()
         }
 
-        // Egress matrix — every one of these must FAIL under the jail.
-        //
-        // These run CONCURRENTLY on purpose. Each blocked check burns its
-        // full timeout, and a fresh-name DNS resolve can take ~30s on a
-        // slow resolver (this machine retries unreachable IPv6 nameservers
-        // first) — sequentially the probe blew past the client's socket
-        // timeout. The probe is a single-purpose process, so threads are
-        // safe here (no fork involved anywhere).
-        let group = DispatchGroup()
-        let queue = DispatchQueue.global()
+        // Which TCP connect path to use. Both share the same contract:
+        // 0 = handshake completed, nonzero = errno (ETIMEDOUT on timeout).
+        let connect: (String, UInt16) -> Int32 = blockingConnects
+            ? { ProbeChecks.connectErrnoBlocking(ip: $0, port: $1, timeout: 4.0) }
+            : { ProbeChecks.connectErrno(ip: $0, port: $1, timeout: 4.0) }
 
-        queue.async(group: group) {
-            record(.tcpCloudflare443, ProbeChecks.connectErrno(ip: "1.1.1.1", port: 443, timeout: 4.0))
+        // Egress matrix — every one of these must FAIL under the jail.
+        // By default the checks run CONCURRENTLY: each blocked check burns
+        // its full timeout, and a fresh-name DNS resolve can take ~30s on a
+        // slow resolver — sequentially the probe blew past the client's
+        // socket timeout. --sequential overrides this for diagnosis.
+        var checks: [() -> Void] = []
+
+        checks.append {
+            record(.tcpCloudflare443, connect("1.1.1.1", 443))
         }
-        queue.async(group: group) {
-            record(.tcpGoogleDNS53, ProbeChecks.connectErrno(ip: "8.8.8.8", port: 53, timeout: 4.0))
+        checks.append {
+            record(.tcpGoogleDNS53, connect("8.8.8.8", 53))
         }
-        queue.async(group: group) {
-            record(.tcpQuad9443, ProbeChecks.connectErrno(ip: "9.9.9.9", port: 443, timeout: 4.0))
+        checks.append {
+            record(.tcpQuad9443, connect("9.9.9.9", 443))
         }
-        queue.async(group: group) {
+        checks.append {
             guard let selfIP = ProbeChecks.primaryExternalIPv4(),
                   let (hairpinFD, hairpinPort) = ProbeChecks.makeListener(ip: selfIP) else { return }
             // Hairpin: bind a real listener on the machine's own external
@@ -71,14 +86,15 @@ enum Probe {
             // refused and not connected.
             defer { Darwin.close(hairpinFD) }
             record(.tcpSelfExternal,
-                   ProbeChecks.connectErrno(ip: selfIP, port: hairpinPort, timeout: 4.0),
+                   connect(selfIP, hairpinPort),
                    Int32(hairpinPort),
                    label: selfIP)
         }
-        queue.async(group: group) {
+        checks.append {
             let (udpResult, udpBytes) = ProbeChecks.udpExchange(ip: "8.8.8.8", port: 53, timeout: 4.0)
             record(.udpDNSQuery, udpResult, udpBytes)
         }
+
         // DNS egress: race FRESH, never-cached hostnames under several
         // public wildcard providers. A fixed name like example.com can
         // resolve from the system resolver cache even when the network is
@@ -94,7 +110,7 @@ enum Probe {
         var dnsOutcomes: [(host: String, rc: Int32, count: Int32)] = []
         for provider in ["vcap.me", "localtest.me", "nip.io"] {
             let host = "aegir-\(AegirUtil.randomHex(bytes: 6)).\(provider)"
-            queue.async(group: group) {
+            checks.append {
                 let sem = DispatchSemaphore(value: 0)
                 var rc: Int32 = -1
                 var count: Int32 = 0
@@ -110,7 +126,17 @@ enum Probe {
                 dnsLock.unlock()
             }
         }
-        group.wait()
+
+        if sequential {
+            for check in checks { check() }
+        } else {
+            let group = DispatchGroup()
+            let queue = DispatchQueue.global()
+            for check in checks {
+                queue.async(group: group, execute: check)
+            }
+            group.wait()
+        }
 
         // ANY fresh name resolving means the resolution channel is open.
         if let resolved = dnsOutcomes.first(where: { $0.rc == 0 }) {
@@ -122,7 +148,7 @@ enum Probe {
 
         // Loopback positive controls — these must SUCCEED under the jail.
         record(.loopbackRoundtrip, ProbeChecks.loopbackSendPing(port: lbPort, timeout: 4.0))
-        record(.loopbackClosedPort, ProbeChecks.connectErrno(ip: "127.0.0.1", port: 9, timeout: 4.0))
+        record(.loopbackClosedPort, connect("127.0.0.1", 9))
 
         // Permission checks — the daemon evaluates these against jail state.
         record(.readLogDir, ProbeChecks.openErrno(path: AegirPaths.logDir))
