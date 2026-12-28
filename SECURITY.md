@@ -22,11 +22,11 @@
 - pf anchor `com.aegir.jail` (declared in `/etc/pf.conf`, rules loaded dynamically):
 
   ```
-  block out from user _splash to any
-  pass out on lo0 from user _splash to any
+  block out proto { tcp, udp } all user _splash
+  pass out on lo0 proto { tcp, udp } all user _splash
   ```
 
-  pf is last-match-wins: loopback matches both rules and the later `pass` wins; everything else matches only the `block`. No state is created for blocked outbound, so return traffic never establishes either. DNS is outbound — also blocked.
+  pf is last-match-wins: loopback TCP/UDP matches both rules and the later `pass` wins; everything else matches only the `block`. No state is created for blocked outbound, so return traffic never establishes either. DNS is outbound UDP — also blocked. The `user` qualifier sits after the address spec per the local `pf.conf(5)` man page; only TCP/UDP packets can be associated with users, which is why the proto qualifier is explicit.
 - The launcher additionally sets `HF_HUB_OFFLINE=1` and a clean environment.
 - `aegir jail test` proves it at runtime: a forked child drops to `_splash` and attempts TCP connects to `1.1.1.1:443` (must fail) and `127.0.0.1:9` (must get `ECONNREFUSED`, i.e. loopback passed pf), and diffs the pf block-rule packet counter.
 - pf on macOS is reference-counted: the daemon records whether *it* enabled pf (`pfctl -E`) and only disables it on jail-off if so (`pfctl -X`), so it never tears down someone else's pf usage.
@@ -72,7 +72,8 @@ The binary is installed `root:wheel 4755` — only root can modify it.
 
 ## Residual risks / notes
 
-- **pf `user` matching** depends on the kernel mapping sockets to credentials; `aegir jail test` exists precisely to verify this on your macOS version after install. If the test fails, the jail is not holding — treat it as broken until fixed.
+- **pf `user` matching covers TCP and UDP only.** pf cannot associate other protocols (ICMP, etc.) with a user, so those are not blocked per-user. TCP/UDP covers HTTP/S, DNS, and every realistic exfil channel for an inference engine. Splash also binds loopback only and runs offline-flagged.
+- **pf `user` matching** depends on the kernel mapping sockets to credentials (stored at socket creation — our launcher drops to `_splash` before exec, so Splash's sockets carry `_splash` credentials); `aegir jail test` exists precisely to verify this on your macOS version after install. If the test fails, the jail is not holding — treat it as broken until fixed. `Scripts/test-pf-syntax.sh` verifies which rule syntaxes this macOS pf accepts (parse-only, safe).
 - **Admin users can sudo.** The log lockdown and socket auth keep *unprivileged* processes and non-owner admins out; a determined admin with sudo can read anything. That is inherent to macOS.
 - **The broker runs as root and performs HTTPS downloads.** Manifest pins are the supply-chain control; keep `manifest.json` root-owned and review pins when aegir itself updates.
 - **AegirBar and the CLI hold no privileges.** All mutations go through the control socket's peer-uid check.

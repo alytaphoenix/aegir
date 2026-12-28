@@ -43,11 +43,11 @@ public final class StatsProvider: @unchecked Sendable {
 
         // ---- updates ----
         var updateAvailable = false
-        if let current = state.engineVersion, let latest = state.latestKnownEngine {
+        if let current = engineVersion, let latest = state.latestKnownEngine {
             updateAvailable = Semver.lessThan(current, latest)
         }
         let updates = UpdateStats(lastCheck: state.lastUpdateCheck,
-                                  engineCurrent: state.engineVersion,
+                                  engineCurrent: engineVersion,
                                   engineLatest: state.latestKnownEngine,
                                   updateAvailable: updateAvailable)
 

@@ -100,9 +100,19 @@ public final class JailManager: @unchecked Sendable {
             logger.daemon("jail.on: pf was disabled; enabled it (pfctl -E), recording pfEnabledByUs=true")
         }
 
-        // 3. Load the anchor.
+        // 3. Load the anchor. If this fails and we were the ones who enabled
+        //    pf, roll that back so a failed jail.on never leaves pf running
+        //    with our half-applied state.
         let load = pfctl(["-a", AegirPaths.pfAnchor, "-f", AegirPaths.pfRulesFile])
         guard load.exitCode == 0 else {
+            if enabledByUs && !pfEnabled {
+                let rollback = pfctl(["-X"])
+                if rollback.exitCode == 0 {
+                    logger.daemon("jail.on: anchor load failed; rolled back pfctl -E (pf disabled again)")
+                } else {
+                    logger.daemon("jail.on: WARNING anchor load failed and pf rollback failed: \(rollback.errorOutput)")
+                }
+            }
             throw AegirDaemonError.pfctlFailed("-a \(AegirPaths.pfAnchor) -f \(AegirPaths.pfRulesFile)",
                                                load.errorOutput)
         }

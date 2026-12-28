@@ -238,6 +238,25 @@ PY
             exit 1
         fi
         ln -sfn "$VERSION" "$PREFIX/engines/splash/current"
+
+        # Record the imported version in the daemon state so stats and
+        # update checks see it immediately.
+        python3 - "/var/db/aegir/state.json" "$VERSION" <<'PY'
+import json, sys
+
+path, version = sys.argv[1], sys.argv[2]
+try:
+    with open(path) as f:
+        state = json.load(f)
+except (OSError, ValueError):
+    state = {}
+state["engineVersion"] = version
+with open(path, "w") as f:
+    json.dump(state, f, indent=2)
+    f.write("\n")
+PY
+        chown root:wheel /var/db/aegir/state.json
+        chmod 0600 /var/db/aegir/state.json
         echo "imported splash $VERSION from $SPLASH_SRC (sha256: $SHA256)"
     fi
 fi

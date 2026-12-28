@@ -71,7 +71,7 @@ final class ProtocolTests: XCTestCase {
             daemonVersion: AegirVersion,
             uptimeSeconds: 42,
             jail: JailStats(on: true, pfEnabled: true, anchorLoaded: true,
-                            rules: [RuleStat(rule: "block out from user _splash to any",
+                            rules: [RuleStat(rule: "block out proto { tcp, udp } all user _splash",
                                              evaluations: 10, packets: 4, bytes: 533)]),
             splash: SplashStats(running: true, engineVersion: "1.4.0",
                                 processes: [SplashProcess(pid: 123, cpuPercent: 95.5,
@@ -114,29 +114,31 @@ final class ProtocolTests: XCTestCase {
 final class PFRulesTests: XCTestCase {
     func testJailRulesTextContent() {
         let text = PFRules.jailRulesText
-        XCTAssertTrue(text.contains("block out from user _splash to any"))
-        XCTAssertTrue(text.contains("pass out on lo0 from user _splash to any"))
+        XCTAssertTrue(text.contains("block out proto { tcp, udp } all user _splash"))
+        XCTAssertTrue(text.contains("pass out on lo0 proto { tcp, udp } all user _splash"))
         // block must come before pass (last-match-wins semantics)
         let blockIdx = text.range(of: "block out")!.lowerBound
         let passIdx = text.range(of: "pass out on lo0")!.lowerBound
         XCTAssertLessThan(blockIdx, passIdx)
+        // pf's lexer is byte-oriented: keep the generated file pure ASCII.
+        XCTAssertTrue(text.unicodeScalars.allSatisfy { $0.isASCII })
     }
 
     func testParseRuleStats() {
         let sample = """
-        @0 block out from user _splash to any
+        @0 block out proto { tcp, udp } all user _splash
           [ Evaluations: 12        Packets: 4         Bytes: 533         States: 0     ]
           [ Inserted: 1          States Creations: 0                                 ]
-        @1 pass out on lo0 from user _splash to any
+        @1 pass out on lo0 proto { tcp, udp } all user _splash
           [ Evaluations: 99        Packets: 50        Bytes: 102400      States: 0     ]
         """
         let rules = PFRules.parseRuleStats(sample)
         XCTAssertEqual(rules.count, 2)
-        XCTAssertEqual(rules[0].rule, "block out from user _splash to any")
+        XCTAssertEqual(rules[0].rule, "block out proto { tcp, udp } all user _splash")
         XCTAssertEqual(rules[0].evaluations, 12)
         XCTAssertEqual(rules[0].packets, 4)
         XCTAssertEqual(rules[0].bytes, 533)
-        XCTAssertEqual(rules[1].rule, "pass out on lo0 from user _splash to any")
+        XCTAssertEqual(rules[1].rule, "pass out on lo0 proto { tcp, udp } all user _splash")
         XCTAssertEqual(rules[1].packets, 50)
         XCTAssertEqual(rules[1].bytes, 102400)
     }
@@ -149,7 +151,7 @@ final class PFRulesTests: XCTestCase {
     func testParseRuleStatsAccumulatesCounterLines() {
         // Some pfctl versions split counters across multiple bracket lines.
         let sample = """
-        @0 block out from user _splash to any
+        @0 block out proto { tcp, udp } all user _splash
           [ Evaluations: 5         Packets: 2         Bytes: 100         States: 0     ]
           [ Evaluations: 3         Packets: 1         Bytes: 50          States: 0     ]
         """
