@@ -299,13 +299,17 @@ public struct AegirStats: Codable, Sendable {
 public struct ModelRecord: Codable, Sendable {
     public var repo: String
     public var revision: String
+    /// The resolved commit sha the snapshot was installed from (HF cache layout).
+    public var commit: String?
     public var sizeBytes: Int
     public var fileCount: Int
     public var installedAt: String
 
-    public init(repo: String, revision: String, sizeBytes: Int, fileCount: Int, installedAt: String) {
-        self.repo = repo; self.revision = revision; self.sizeBytes = sizeBytes
-        self.fileCount = fileCount; self.installedAt = installedAt
+    public init(repo: String, revision: String, commit: String? = nil,
+                sizeBytes: Int, fileCount: Int, installedAt: String) {
+        self.repo = repo; self.revision = revision; self.commit = commit
+        self.sizeBytes = sizeBytes; self.fileCount = fileCount
+        self.installedAt = installedAt
     }
 }
 

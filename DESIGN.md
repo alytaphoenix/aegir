@@ -46,7 +46,7 @@ Named for Ægir, the Norse jötunn of the sea who brewed ale for the gods — an
 
 - **`aegir`** — user CLI. Talks to the daemon over the two Unix sockets. `logs` reads the log directory directly (permissions enforce sudo).
 - **`aegird`** — root launchd daemon (`com.aegir.daemon`). Owns pf, both sockets, the update broker, and log permissions.
-- **`aegir-splash`** — setuid-root C launcher. The *only* privileged code that runs in the user's context. Verifies the caller, verifies the engine binary, drops privileges irreversibly to `_splash`, scrubs the environment, and execs the real `splash`. Point oMLX's external-engine launcher path at it.
+- **`aegir-splash`** — setuid-root C launcher. The *only* privileged code that runs in the user's context. Verifies the caller, verifies the engine binary, drops privileges irreversibly to `_splash`, scrubs the environment, and execs the real `splash`. Invoked by `aegir serve` (the native path) or directly by any parent process.
 - **pf anchor `com.aegir.jail`** — declared in `/etc/pf.conf` (install adds one line between markers), rules loaded dynamically with `pfctl -a com.aegir.jail -f …`.
 
 ## The `_splash` service account
@@ -100,7 +100,7 @@ block out proto { tcp, udp } all user _splash
 pass out on lo0 proto { tcp, udp } all user _splash
 ```
 
-Syntax follows the local `pf.conf(5)` man page: `user` is a trailing rule qualifier placed after the address spec (`all user <name>`) — an earlier draft put it between `from` and the address, which macOS pf rejects with a syntax error (verified on macOS 27; `Scripts/test-pf-syntax.sh` checks candidate syntaxes parse-only). pf uses last-match-wins (no `quick`): loopback TCP/UDP matches both rules and the later `pass` wins; traffic on real interfaces matches only the `block`. Only TCP and UDP packets can be associated with users in pf, so the proto qualifier is explicit — this covers HTTP/S, DNS and all realistic exfil channels; other protocols (ICMP etc.) cannot be filtered per-user by pf (see SECURITY.md). Outbound block means no state is created, so unsolicited inbound never establishes either. Splash additionally binds loopback only (oMLX starts it on a free loopback port) and runs with `HF_HUB_OFFLINE=1`. The generated file is kept pure ASCII (pf's lexer is byte-oriented).
+Syntax follows the local `pf.conf(5)` man page: `user` is a trailing rule qualifier placed after the address spec (`all user <name>`) — an earlier draft put it between `from` and the address, which macOS pf rejects with a syntax error (verified on macOS 27; `Scripts/test-pf-syntax.sh` checks candidate syntaxes parse-only). pf uses last-match-wins (no `quick`): loopback TCP/UDP matches both rules and the later `pass` wins; traffic on real interfaces matches only the `block`. Only TCP and UDP packets can be associated with users in pf, so the proto qualifier is explicit — this covers HTTP/S, DNS and all realistic exfil channels; other protocols (ICMP etc.) cannot be filtered per-user by pf (see SECURITY.md). Outbound block means no state is created, so unsolicited inbound never establishes either. Splash additionally binds loopback only (`aegir serve` passes `--host 127.0.0.1`) and runs with `HF_HUB_OFFLINE=1`/`--offline`. The generated file is kept pure ASCII (pf's lexer is byte-oriented).
 
 Jail on: `pfctl -E` (reference-counted on macOS; daemon records whether *it* enabled pf) + load anchor + `chmod 0700 /var/log/aegir`.
 Jail off: flush anchor (`pfctl -a com.aegir.jail -F all`) + `pfctl -X` only if the daemon enabled pf + `chmod 0755 /var/log/aegir`.
@@ -164,7 +164,7 @@ Rule counters come from `pfctl -a com.aegir.jail -v -s Rules` — they are the p
 
 ## Launcher environment
 
-The launcher builds the environment from scratch (never inherits the caller's wholesale): fixed `PATH`, `HOME=/var/db/aegir/home`, `TMPDIR=/var/db/aegir/tmp`, `HF_HOME=/var/db/aegir/cache`, `HF_HUB_OFFLINE=1`, `LANG=C`, `USER`/`LOGNAME`=`_splash`; `umask(077)` is set before exec. It then copies through **only** caller variables matching `SPLASH_*` or `HF_*` that it did not already set — these are read by Splash itself, never by the dynamic loader (`DYLD_*`/`LD_*` are never passed; this matters because the exec happens *after* the privilege drop, so dyld's setuid protections no longer apply). This preserves oMLX's `SPLASH_API_KEY`, `HF_HUB_CACHE` and `HF_HUB_OFFLINE` while blocking `DYLD_INSERT_LIBRARIES`-style attacks. Caller-provided `HF_HUB_CACHE` wins over the default so oMLX's snapshot-symlink mechanism keeps working; the model files it points at should live in `/var/db/aegir/models` (readable by the admin group) for the locked setup.
+The launcher builds the environment from scratch (never inherits the caller's wholesale): fixed `PATH`, `HOME=/var/db/aegir/home`, `TMPDIR=/var/db/aegir/tmp`, `HF_HOME=/var/db/aegir/cache`, `HF_HUB_OFFLINE=1`, `LANG=C`, `USER`/`LOGNAME`=`_splash`; `umask(077)` is set before exec. It then copies through **only** caller variables matching `SPLASH_*` or `HF_*` that it did not already set — these are read by Splash itself, never by the dynamic loader (`DYLD_*`/`LD_*` are never passed; this matters because the exec happens *after* the privilege drop, so dyld's setuid protections no longer apply). This preserves `SPLASH_API_KEY`, `HF_HUB_CACHE` and `HF_HUB_OFFLINE` (set by `aegir serve` or any parent process) while blocking `DYLD_INSERT_LIBRARIES`-style attacks. Caller-provided `HF_HUB_CACHE` wins over the default; `aegir serve` points it at the locked model store `/var/db/aegir/models` (HF hub cache layout, readable by the admin group).
 
 Before exec the launcher verifies: the `current` symlink and the resolved binary are owned by root and not group/other-writable.
 
@@ -174,9 +174,11 @@ Before exec the launcher verifies: the `current` symlink and the resolved binary
 
 `sudo ./Scripts/uninstall.sh` — reverses everything (with `--keep-models` to preserve the model store).
 
-## oMLX integration
+## Serving and clients
 
-oMLX → Settings → Integrations → External engines → launcher path: `/Library/Aegir/bin/aegir-splash`. oMLX then starts Splash through the jail exactly as it would start it directly: same argv, same env contract (`SPLASH_API_KEY`, `HF_HUB_CACHE`, `HF_HUB_OFFLINE`), same process-group lifecycle (the launcher execs, so signals and the watchdog behave identically). Set oMLX's model base path / HF cache to `/var/db/aegir/models` and `/var/db/aegir/cache` so everything lives inside the locked dirs.
+**`aegir serve` is the native, standalone path** — no other software required. It execs the setuid launcher with `splash serve` arguments (loopback bind, `--offline`, generated or provided API key via `SPLASH_API_KEY`), so the server process runs as `_splash` inside the jail from the start. The model store is laid out as a standard HF hub cache (`models--owner--repo/refs/<revision>` + `snapshots/<commit>/`) by the update broker, which is what lets `splash serve --offline` resolve models from the locked store with zero network access. The CLI process is replaced by the engine (exec chain), so Ctrl-C and signals reach the server directly.
+
+**Any OpenAI-compatible HTTP client works** against the served API — aegir has no client dependency. oMLX, for example, can optionally point its external-engine launcher path at `/Library/Aegir/bin/aegir-splash` to start Splash through the jail itself (same argv/env contract, same process lifecycle); this is one option among many, not a requirement.
 
 ## AegirBar — menu bar app
 

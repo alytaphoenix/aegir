@@ -235,6 +235,14 @@ public final class UpdateBroker: @unchecked Sendable {
         let revision = (requestedRevision?.isEmpty == false) ? requestedRevision! : "main"
         logger.broker("update.model: repo=\(repo) revision=\(revision)")
 
+        // Resolve the revision to a commit sha up front: the model store is
+        // laid out as a standard Hugging Face hub cache
+        // (models--owner--repo/refs/<revision> + snapshots/<commit>/...) so
+        // that `splash serve --offline` can resolve the model from the locked
+        // store without any network access.
+        let commit = try resolveCommit(repo: repo, revision: revision)
+        let cacheName = "models--" + repo.replacingOccurrences(of: "/", with: "--")
+
         // 1. List the files via the HF API.
         guard let treeURL = URL(string: "\(huggingFace)/api/models/\(repo)/tree/\(revision)?recursive=true") else {
             throw AegirDaemonError.brokerError("invalid revision for URL: \(revision)")
@@ -267,13 +275,15 @@ public final class UpdateBroker: @unchecked Sendable {
             throw AegirDaemonError.brokerError("no files listed for \(repo)@\(revision)")
         }
 
-        // 2. Download each file into staging, verifying size and sha256.
+        // 2. Download each file into the staging snapshot, verifying size
+        //    and sha256.
         let fm = FileManager.default
-        let stagingRoot = (AegirPaths.stagingDir as NSString).appendingPathComponent("models/\(repo)")
+        let stagingRoot = (AegirPaths.stagingDir as NSString).appendingPathComponent(cacheName)
+        let snapshotDir = (stagingRoot as NSString).appendingPathComponent("snapshots/\(commit)")
         try? fm.removeItem(atPath: stagingRoot)
         var totalBytes = 0
         for file in files {
-            let destPath = (stagingRoot as NSString).appendingPathComponent(file.path)
+            let destPath = (snapshotDir as NSString).appendingPathComponent(file.path)
             try fm.createDirectory(atPath: (destPath as NSString).deletingLastPathComponent,
                                    withIntermediateDirectories: true)
             guard let url = URL(string: "\(huggingFace)/\(repo)/resolve/\(revision)/\(file.path)") else {
@@ -299,6 +309,16 @@ public final class UpdateBroker: @unchecked Sendable {
         }
         logger.broker("update.model: downloaded \(files.count) files (\(totalBytes) bytes), all verified")
 
+        // 2b. Record the branch -> commit ref so offline resolution works.
+        //     (Skip when the revision already is the commit sha.)
+        if revision != commit,
+           revision.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "." }) {
+            let refsDir = (stagingRoot as NSString).appendingPathComponent("refs")
+            try fm.createDirectory(atPath: refsDir, withIntermediateDirectories: true)
+            let refFile = (refsDir as NSString).appendingPathComponent(revision)
+            try (commit + "\n").write(toFile: refFile, atomically: true, encoding: .utf8)
+        }
+
         // 3. chown -R _splash:admin (numeric ids), dirs 0750 / files 0640.
         guard let pw = getpwnam(AegirPaths.serviceUser), let gr = getgrnam("admin") else {
             throw AegirDaemonError.brokerError(
@@ -312,24 +332,18 @@ public final class UpdateBroker: @unchecked Sendable {
         }
         applyPermissions(root: stagingRoot, dirMode: 0o750, fileMode: 0o640)
 
-        // 4. Move into the model store at /var/db/aegir/models/{repo}/.
+        // 4. Move into the model store at /var/db/aegir/models/<cacheName>/.
         try fm.createDirectory(atPath: AegirPaths.modelsDir, withIntermediateDirectories: true)
         chmod(AegirPaths.modelsDir, 0o750)
         chown(AegirPaths.modelsDir, uid, gid)
-        let destRoot = (AegirPaths.modelsDir as NSString).appendingPathComponent(repo)
-        let destParent = (destRoot as NSString).deletingLastPathComponent
-        try fm.createDirectory(atPath: destParent, withIntermediateDirectories: true)
-        chmod(destParent, 0o750)
-        chown(destParent, uid, gid)
+        let destRoot = (AegirPaths.modelsDir as NSString).appendingPathComponent(cacheName)
         try? fm.removeItem(atPath: destRoot)
         try fm.moveItem(atPath: stagingRoot, toPath: destRoot)
-        // Remove the now-empty staging intermediate directories.
-        try? fm.removeItem(atPath: (stagingRoot as NSString).deletingLastPathComponent)
-        try? fm.removeItem(atPath: (AegirPaths.stagingDir as NSString).appendingPathComponent("models"))
 
         // 5. Upsert the ModelRecord in state.
-        let record = ModelRecord(repo: repo, revision: revision, sizeBytes: totalBytes,
-                                 fileCount: files.count, installedAt: iso8601Now())
+        let record = ModelRecord(repo: repo, revision: revision, commit: commit,
+                                 sizeBytes: totalBytes, fileCount: files.count,
+                                 installedAt: iso8601Now())
         try stateStore.update { state in
             if let index = state.models.firstIndex(where: { $0.repo == repo }) {
                 state.models[index] = record
@@ -514,6 +528,24 @@ public final class UpdateBroker: @unchecked Sendable {
 
     private func isSafeRelativePath(_ path: String) -> Bool {
         !path.isEmpty && !path.hasPrefix("/") && !path.contains("..")
+    }
+
+    /// Resolve a branch/tag revision to its commit sha via the Hub API.
+    /// A full 40-hex commit is returned as-is. The sha is needed for the
+    /// hub-cache layout (snapshots/<commit>) that offline serving resolves.
+    private func resolveCommit(repo: String, revision: String) throws -> String {
+        if revision.count == 40, revision.allSatisfy({ $0.isHexDigit }) {
+            return revision.lowercased()
+        }
+        guard let url = URL(string: "\(huggingFace)/api/models/\(repo)/revision/\(revision)") else {
+            throw AegirDaemonError.brokerError("invalid revision for URL: \(revision)")
+        }
+        let json = try httpGetJSON(url)
+        guard let dict = json as? [String: Any], let sha = dict["sha"] as? String, !sha.isEmpty else {
+            throw AegirDaemonError.brokerError(
+                "could not resolve a commit for \(repo)@\(revision) (Hub response had no sha)")
+        }
+        return sha
     }
 
     // MARK: - HTTP

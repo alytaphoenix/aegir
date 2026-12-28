@@ -362,14 +362,11 @@ cat <<EOF
 
 Install complete. Next steps:
 
-  1. Point oMLX at the launcher:
-       oMLX -> Settings -> Integrations -> External engines
-       -> launcher path: $PREFIX/bin/aegir-splash
-     Set oMLX's model base path to $DB/models and its HF cache to $DB/cache
-     so everything lives inside the locked directories.
-
-  2. Check status:    $PREFIX/bin/aegir status
-  3. Verify the jail: $PREFIX/bin/aegir jail test
-  4. Turn the jail on: $PREFIX/bin/aegir jail on
+  1. Check status:    aegir status
+  2. Verify the jail: aegir jail test
+  3. Install a model: aegir update model OWNER/REPO
+  4. Serve it:        aegir serve --model OWNER/REPO
+     (binds 127.0.0.1, runs as _splash inside the jail, offline;
+      prints the endpoint and API key; Ctrl-C stops)
 
 EOF

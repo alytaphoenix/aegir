@@ -51,15 +51,37 @@ aegir update check        # engine + model update status
 aegir update engine       # download + verify + install the latest Splash
 aegir update model mlx-community/Qwen3.8-27B-4bit
 aegir models list
+aegir serve --model mlx-community/Qwen3.8-27B-4bit   # run + serve inside the jail (Ctrl-C stops)
 ```
 
 `AegirBar` (built as part of `swift build`) sits in the menu bar: shield icon locks when the jail is on, menu has the toggle, jail test, update check, and a live stats window. Optionally autostart it with the included `Resources/com.aegir.bar.plist` LaunchAgent.
 
-## oMLX integration
+## Run and serve Splash (standalone — no other software required)
 
-In oMLX: **Settings → Integrations → External engines → launcher path** → `/Library/Aegir/bin/aegir-splash`.
+```bash
+aegir update model mlx-community/Qwen3.8-27B-4bit
+```
 
-oMLX starts Splash through the jail exactly as it would directly — same argv, same env contract (`SPLASH_API_KEY`, `HF_HUB_CACHE`, `HF_HUB_OFFLINE` pass through the launcher's allowlist), same process-group lifecycle (the launcher `exec`s, so oMLX's watchdog and signals behave identically). For the fully locked setup, manage models with `aegir update model` into `/var/db/aegir/models` and point oMLX's model directory there (readable via the admin group).
+```bash
+aegir serve --model mlx-community/Qwen3.8-27B-4bit
+```
+
+`aegir serve` execs the setuid launcher, which drops to `_splash` and starts `splash serve` **inside the jail**: the server binds `127.0.0.1` only, resolves the model offline from the locked store, and pf blocks all its non-loopback traffic. It prints the endpoint and a generated API key; Ctrl-C stops the server. All `splash serve` options pass through after `--` (e.g. `aegir serve --model OWNER/REPO -- --max-context 64K`).
+
+Talk to it with any OpenAI-compatible client:
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H "Authorization: Bearer YOUR_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"mlx-community/Qwen3.8-27B-4bit","messages":[{"role":"user","content":"hello"}]}'
+```
+
+`aegir status` shows the running server (process, memory) and the jail counters while it serves.
+
+## Optional: other clients
+
+Any OpenAI-compatible client can talk to the served API — aegir has no client dependency. If you use [oMLX](https://github.com/jundot/omlx), you can alternatively point its external-engine launcher path at `/Library/Aegir/bin/aegir-splash` so it starts Splash through the jail itself (same argv/env contract, same process lifecycle — the launcher `exec`s). Not required; `aegir serve` is the native path.
 
 ## Verify the jail is holding
 

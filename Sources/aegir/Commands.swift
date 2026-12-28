@@ -182,6 +182,8 @@ enum Commands {
             try update(rest)
         case "models":
             try models(rest)
+        case "serve":
+            try Serve.run(rest)
         case "ping":
             try requireNoArgs(rest, command: "ping")
             try ping()
@@ -677,6 +679,10 @@ enum Commands {
                                                 note: unpinned installs are recorded in the audit log
           update model REPO [--revision REV]    install a model via the root update broker
           models list                           table of installed models
+          serve --model REPO [--port N] [--revision REV] [--api-key KEY] [-- EXTRA...]
+                                                run and serve Splash natively inside the jail
+                                                (binds 127.0.0.1, runs as _splash, offline model
+                                                resolution from the locked store; Ctrl-C stops)
           ping                                  daemon version and uptime
           version                               print the aegir version
           help                                  show this help

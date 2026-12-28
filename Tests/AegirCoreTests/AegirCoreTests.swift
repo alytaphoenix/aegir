@@ -94,13 +94,22 @@ final class ProtocolTests: XCTestCase {
 
     func testStateRoundTrip() throws {
         var state = AegirState(jailOn: true, pfEnabledByUs: true, engineVersion: "1.4.0")
-        state.models.append(ModelRecord(repo: "a/b", revision: "main", sizeBytes: 5,
-                                        fileCount: 2, installedAt: "2026-01-01T00:00:00Z"))
+        state.models.append(ModelRecord(repo: "a/b", revision: "main", commit: "abc123",
+                                        sizeBytes: 5, fileCount: 2, installedAt: "2026-01-01T00:00:00Z"))
         let data = try JSONEncoder().encode(state)
         let decoded = try JSONDecoder().decode(AegirState.self, from: data)
         XCTAssertTrue(decoded.jailOn)
         XCTAssertTrue(decoded.pfEnabledByUs)
         XCTAssertEqual(decoded.models.first?.repo, "a/b")
+        XCTAssertEqual(decoded.models.first?.commit, "abc123")
+    }
+
+    func testModelRecordDecodesWithoutCommit() throws {
+        // State written by older versions has no commit field.
+        let json = #"{"repo":"a/b","revision":"main","sizeBytes":5,"fileCount":2,"installedAt":"x"}"#
+        let record = try JSONDecoder().decode(ModelRecord.self, from: Data(json.utf8))
+        XCTAssertNil(record.commit)
+        XCTAssertEqual(record.repo, "a/b")
     }
 
     func testManifestRoundTrip() throws {
