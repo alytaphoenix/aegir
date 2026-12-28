@@ -23,7 +23,7 @@ public final class StatsProvider: @unchecked Sendable {
         let info = ProcessUtils.run("/sbin/pfctl", ["-s", "info"], timeout: 30)
         let pfEnabled = info.stdout.contains("Status: Enabled")
         let rulesResult = ProcessUtils.run(
-            "/sbin/pfctl", ["-a", AegirPaths.pfAnchor, "-v", "-s", "Rules"], timeout: 30)
+            "/sbin/pfctl", ["-a", AegirPaths.pfAnchor, "-v", "-s", "rules"], timeout: 30)
         let rules = rulesResult.exitCode == 0 ? PFRules.parseRuleStats(rulesResult.stdout) : []
         let anchorLoaded = rulesResult.exitCode == 0 && !rules.isEmpty
         let jail = JailStats(on: state.jailOn, pfEnabled: pfEnabled,

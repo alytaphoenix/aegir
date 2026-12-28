@@ -73,7 +73,7 @@ public final class JailManager: @unchecked Sendable {
         let state = stateStore.state
         let info = pfctl(["-s", "info"])
         let pfEnabled = info.stdout.contains("Status: Enabled")
-        let rulesResult = pfctl(["-a", AegirPaths.pfAnchor, "-v", "-s", "Rules"])
+        let rulesResult = pfctl(["-a", AegirPaths.pfAnchor, "-v", "-s", "rules"])
         let rules = rulesResult.exitCode == 0 ? PFRules.parseRuleStats(rulesResult.stdout) : []
         return try jsonValue(JailSetResult(on: state.jailOn,
                                            pfEnabled: pfEnabled,
@@ -87,7 +87,24 @@ public final class JailManager: @unchecked Sendable {
         // 1. Generate the rules file before loading it.
         try writeRulesFile()
 
-        // 2. Make sure pf itself is enabled; record if we had to enable it.
+        // 2. Verify the anchor is declared in the kernel's main ruleset.
+        //     Anchor declarations in /etc/pf.conf only take effect when the
+        //     main ruleset is (re)loaded — editing the file after boot leaves
+        //     the kernel without the anchor point, and rules loaded into it
+        //     are never evaluated. Fail loudly with the fix instead of
+        //     silently running an unenforced jail. (Checked before enabling
+        //     pf so a refusal leaves nothing half-applied.)
+        let mainRules = pfctl(["-s", "rules"])
+        if mainRules.exitCode == 0 &&
+           !mainRules.stdout.contains("anchor \"\(AegirPaths.pfAnchor)\"") {
+            logger.daemon("jail.on: REFUSING — anchor \(AegirPaths.pfAnchor) is not declared in the kernel main ruleset")
+            throw AegirDaemonError.pfctlFailed(
+                "anchor check",
+                "anchor \"\(AegirPaths.pfAnchor)\" is not declared in the kernel main ruleset. " +
+                "Reload it once with: sudo pfctl -f /etc/pf.conf — then run: aegir jail on")
+        }
+
+        // 3. Make sure pf itself is enabled; record if we had to enable it.
         let info = pfctl(["-s", "info"])
         let pfEnabled = info.stdout.contains("Status: Enabled")
         var enabledByUs = stateStore.state.pfEnabledByUs
@@ -100,7 +117,7 @@ public final class JailManager: @unchecked Sendable {
             logger.daemon("jail.on: pf was disabled; enabled it (pfctl -E), recording pfEnabledByUs=true")
         }
 
-        // 3. Load the anchor. If this fails and we were the ones who enabled
+        // 4. Load the anchor. If this fails and we were the ones who enabled
         //    pf, roll that back so a failed jail.on never leaves pf running
         //    with our half-applied state.
         let load = pfctl(["-a", AegirPaths.pfAnchor, "-f", AegirPaths.pfRulesFile])
@@ -117,10 +134,10 @@ public final class JailManager: @unchecked Sendable {
                                                load.errorOutput)
         }
 
-        // 4. Lock the logs down while the jail is on.
+        // 5. Lock the logs down while the jail is on.
         chmod(AegirPaths.logDir, 0o700)
 
-        // 5. Persist.
+        // 6. Persist.
         try stateStore.update {
             $0.jailOn = true
             $0.pfEnabledByUs = enabledByUs
@@ -214,7 +231,7 @@ public final class JailManager: @unchecked Sendable {
     /// Sum the packet counters of the block rule(s) in our anchor, from
     /// `pfctl -a com.aegir.jail -v -s Rules`. nil if pfctl failed.
     private func blockRulePackets() -> Int? {
-        let result = pfctl(["-a", AegirPaths.pfAnchor, "-v", "-s", "Rules"])
+        let result = pfctl(["-a", AegirPaths.pfAnchor, "-v", "-s", "rules"])
         guard result.exitCode == 0 else { return nil }
         return PFRules.parseRuleStats(result.stdout)
             .filter { $0.rule.contains("block out") }

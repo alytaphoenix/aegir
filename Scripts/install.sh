@@ -280,6 +280,19 @@ anchor "com.aegir.jail"
 # END AEGIR
 EOF
     echo "appended the $ANCHOR anchor to $PF_CONF (between BEGIN/END AEGIR markers)"
+
+    # Anchor declarations only take effect when the main ruleset is loaded.
+    # Reload it once so the kernel knows the anchor point. Caveat (from
+    # Apple's pf.conf header): this flushes anchors that system services
+    # inserted dynamically at runtime; the com.apple anchors reload from
+    # /etc/pf.anchors/com.apple, so this matches boot state.
+    echo "reloading the main ruleset so the kernel picks up the anchor declaration"
+    echo "(note: this flushes dynamically-inserted system anchors; file-based ones reload)"
+    if pfctl -f "$PF_CONF"; then
+        echo "main ruleset reloaded"
+    else
+        echo "warning: pfctl -f $PF_CONF failed; run it manually with sudo, then 'aegir jail on'" >&2
+    fi
 fi
 
 # --- install binaries ----------------------------------------------------
