@@ -313,7 +313,12 @@ enum Commands {
     /// aegir jail test — control socket {cmd:jail.test}; prints a verdict.
     /// Exits 1 when the verdict is FAIL (the jail is not holding).
     static func jailTest() throws {
-        let response = try controlClient().send(AegirRequest(cmd: .jailTest))
+        // The daemon allows the probe up to 90s (blocked connects burn
+        // their timeouts; a fresh-name DNS resolve can take ~30s on a slow
+        // resolver), so the client must wait well past that — the default
+        // 30s produced "read failed: Resource temporarily unavailable".
+        let response = try SocketClient(path: AegirPaths.controlSocket, timeoutSeconds: 150)
+            .send(AegirRequest(cmd: .jailTest))
         guard let data = try checkResponse(response) else {
             throw DaemonError(message: "daemon returned an empty jail.test payload")
         }

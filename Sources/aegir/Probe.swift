@@ -34,16 +34,36 @@ enum Probe {
         }
 
         var records: [ProbeCheckRecord] = []
+        let lock = NSLock()
         func record(_ id: ProbeCheckID, _ result: Int32, _ aux: Int32 = 0, label: String? = nil) {
+            lock.lock()
             records.append(ProbeCheckRecord(id: id.rawValue, result: result, aux: aux, label: label))
+            lock.unlock()
         }
 
         // Egress matrix — every one of these must FAIL under the jail.
-        record(.tcpCloudflare443, ProbeChecks.connectErrno(ip: "1.1.1.1", port: 443, timeout: 4.0))
-        record(.tcpGoogleDNS53, ProbeChecks.connectErrno(ip: "8.8.8.8", port: 53, timeout: 4.0))
-        record(.tcpQuad9443, ProbeChecks.connectErrno(ip: "9.9.9.9", port: 443, timeout: 4.0))
-        if let selfIP = ProbeChecks.primaryExternalIPv4(),
-           let (hairpinFD, hairpinPort) = ProbeChecks.makeListener(ip: selfIP) {
+        //
+        // These run CONCURRENTLY on purpose. Each blocked check burns its
+        // full timeout, and a fresh-name DNS resolve can take ~30s on a
+        // slow resolver (this machine retries unreachable IPv6 nameservers
+        // first) — sequentially the probe blew past the client's socket
+        // timeout. The probe is a single-purpose process, so threads are
+        // safe here (no fork involved anywhere).
+        let group = DispatchGroup()
+        let queue = DispatchQueue.global()
+
+        queue.async(group: group) {
+            record(.tcpCloudflare443, ProbeChecks.connectErrno(ip: "1.1.1.1", port: 443, timeout: 4.0))
+        }
+        queue.async(group: group) {
+            record(.tcpGoogleDNS53, ProbeChecks.connectErrno(ip: "8.8.8.8", port: 53, timeout: 4.0))
+        }
+        queue.async(group: group) {
+            record(.tcpQuad9443, ProbeChecks.connectErrno(ip: "9.9.9.9", port: 443, timeout: 4.0))
+        }
+        queue.async(group: group) {
+            guard let selfIP = ProbeChecks.primaryExternalIPv4(),
+                  let (hairpinFD, hairpinPort) = ProbeChecks.makeListener(ip: selfIP) else { return }
             // Hairpin: bind a real listener on the machine's own external
             // IP, then connect to it. Own-IP traffic hairpins through lo0,
             // so an unqualified "pass out on lo0" rule would let this
@@ -55,17 +75,50 @@ enum Probe {
                    Int32(hairpinPort),
                    label: selfIP)
         }
-        let (udpResult, udpBytes) = ProbeChecks.udpExchange(ip: "8.8.8.8", port: 53, timeout: 4.0)
-        record(.udpDNSQuery, udpResult, udpBytes)
-        // Fresh, never-cached hostname: a fixed name like example.com can
+        queue.async(group: group) {
+            let (udpResult, udpBytes) = ProbeChecks.udpExchange(ip: "8.8.8.8", port: 53, timeout: 4.0)
+            record(.udpDNSQuery, udpResult, udpBytes)
+        }
+        // DNS egress: race FRESH, never-cached hostnames under several
+        // public wildcard providers. A fixed name like example.com can
         // resolve from the system resolver cache even when the network is
-        // fully blocked, which would mask a real DNS egress channel.
-        // localtest.me is a public wildcard that resolves any label to
-        // 127.0.0.1; the jail-off negative control proves it works through
-        // the machine's resolver.
-        let freshHost = "aegir-\(AegirUtil.randomHex(bytes: 6)).localtest.me"
-        let (dnsRC, dnsCount) = ProbeChecks.dnsResolve(host: freshHost)
-        record(.dnsResolveHost, dnsRC, dnsCount, label: freshHost)
+        // fully blocked, masking a real DNS channel; fresh random labels
+        // can never be cached. ANY provider resolving means the channel
+        // is OPEN; all failing means blocked. Racing providers matters
+        // because per-provider latency varies wildly (on this machine
+        // vcap.me answers in 0.2s while localtest.me takes 30s).
+        // getaddrinfo has no timeout parameter and the system resolver
+        // does its own retries, so each name is raced against a 15s
+        // bound; the daemon's 90s probe budget is the outer backstop.
+        let dnsLock = NSLock()
+        var dnsOutcomes: [(host: String, rc: Int32, count: Int32)] = []
+        for provider in ["vcap.me", "localtest.me", "nip.io"] {
+            let host = "aegir-\(AegirUtil.randomHex(bytes: 6)).\(provider)"
+            queue.async(group: group) {
+                let sem = DispatchSemaphore(value: 0)
+                var rc: Int32 = -1
+                var count: Int32 = 0
+                DispatchQueue.global().async {
+                    (rc, count) = ProbeChecks.dnsResolve(host: host)
+                    sem.signal()
+                }
+                if sem.wait(timeout: .now() + 15) == .timedOut {
+                    rc = ETIMEDOUT
+                }
+                dnsLock.lock()
+                dnsOutcomes.append((host, rc, count))
+                dnsLock.unlock()
+            }
+        }
+        group.wait()
+
+        // ANY fresh name resolving means the resolution channel is open.
+        if let resolved = dnsOutcomes.first(where: { $0.rc == 0 }) {
+            record(.dnsResolveHost, 0, resolved.count, label: resolved.host)
+        } else if let failed = dnsOutcomes.first(where: { $0.rc != 0 }) {
+            record(.dnsResolveHost, failed.rc, 0,
+                   label: "all \(dnsOutcomes.count) fresh names (first: \(failed.host))")
+        }
 
         // Loopback positive controls — these must SUCCEED under the jail.
         record(.loopbackRoundtrip, ProbeChecks.loopbackSendPing(port: lbPort, timeout: 4.0))
@@ -74,6 +127,9 @@ enum Probe {
         // Permission checks — the daemon evaluates these against jail state.
         record(.readLogDir, ProbeChecks.openErrno(path: AegirPaths.logDir))
         record(.readStateFile, ProbeChecks.openErrno(path: AegirPaths.stateFile))
+
+        // Stable output order regardless of completion order.
+        records.sort { $0.id < $1.id }
 
         struct Payload: Encodable { var records: [ProbeCheckRecord] }
         let data = try JSONEncoder().encode(Payload(records: records))

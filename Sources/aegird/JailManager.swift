@@ -251,6 +251,7 @@ public final class JailManager: @unchecked Sendable {
 
     public func runJailTest() throws -> JSONValue {
         logger.daemon("jail.test: starting enforcement matrix probe")
+        let startedAt = Date()
 
         let countersBefore = blockRulePackets()
 
@@ -403,7 +404,7 @@ public final class JailManager: @unchecked Sendable {
             detail += "; WARNING: could not read pf rule counters"
         }
 
-        logger.daemon("jail.test: pass=\(pass) outboundBlocked=\(outboundBlocked) loopbackAllowed=\(loopbackAllowed) delta=\(delta) checks=\(checks.count)")
+        logger.daemon("jail.test: pass=\(pass) outboundBlocked=\(outboundBlocked) loopbackAllowed=\(loopbackAllowed) delta=\(delta) checks=\(checks.count) elapsed=\(String(format: "%.1f", Date().timeIntervalSince(startedAt)))s")
         return try jsonValue(JailTestResult(
             outboundBlocked: outboundBlocked,
             loopbackAllowed: loopbackAllowed,
