@@ -445,7 +445,7 @@ public enum AegirUtil {
 
     /// Directory/file modes for the model store depending on jail state.
     /// Jailed: nothing for group/other (sudo required to read). Unjailed:
-    /// admin group may read (oMLX-style clients), world still nothing.
+    /// admin group may read (local admin users), world still nothing.
     public static func modelStoreModes(jailed: Bool) -> (dir: UInt16, file: UInt16) {
         jailed ? (0o700, 0o600) : (0o750, 0o640)
     }

@@ -12,23 +12,30 @@
 **Out of scope**
 
 - Kernel exploits, physical access, compromise of the admin user's session (an admin can `sudo` anyway — that is by design).
-- Inbound connections to Splash: prevented by Splash binding loopback only (oMLX starts it on a free loopback port) plus the outbound block; pf cannot filter inbound packets by user, so loopback-only binding is the inbound control. If you run Splash in a way that binds external interfaces, add your own inbound pf rules.
+- Inbound connections to Splash: prevented by Splash binding loopback only (`aegir serve` binds 127.0.0.1 on a free loopback port) plus the outbound block; pf cannot filter inbound packets by user, so loopback-only binding is the inbound control. If you run Splash in a way that binds external interfaces, add your own inbound pf rules.
 
 ## How each requirement is enforced
 
 ### No internet egress
 
-- Splash runs as `_splash` (hidden user, uid 200–499, shell `/usr/bin/false`, locked password).
-- pf anchor `com.aegir.jail` (declared in `/etc/pf.conf`, rules loaded dynamically):
+- Splash runs as `_splash` (hidden user, uid 200–499, shell `/usr/bin/false`, locked password) — the one local uid *not* in the jail's allowlist.
+- pf anchor `com.aegir.jail` (declared in `/etc/pf.conf`, rules loaded dynamically). The shipped ruleset is **fail-closed** — an unqualified block that matches every outbound packet whether or not pf's per-packet credential lookup succeeds, with pass rules after it (pf is last-match-wins):
 
   ```
-  block out proto { tcp, udp } all user _splash
-  pass out on lo0 proto { tcp, udp } all user _splash
+  block drop out proto { tcp, udp, icmp, ipv6-icmp } all
+  pass out proto tcp all flags R/R no state
+  pass out on lo0 inet proto tcp from 127.0.0.0/8 to 127.0.0.0/8 flags SA/SA
+  pass out on lo0 inet proto { tcp, udp, icmp } from 127.0.0.0/8 to 127.0.0.0/8
+  pass out on lo0 inet6 proto tcp from ::1 to ::1 flags SA/SA
+  pass out on lo0 inet6 proto { tcp, udp, ipv6-icmp } from ::1 to ::1
+  pass out proto tcp all flags SA/SA user { <allowlist> }
+  pass out proto { tcp, udp, icmp, ipv6-icmp } all user { <allowlist> }
   ```
 
-  pf is last-match-wins: loopback TCP/UDP matches both rules and the later `pass` wins; everything else matches only the `block`. No state is created for blocked outbound, so return traffic never establishes either. DNS is outbound UDP — also blocked. The `user` qualifier sits after the address spec per the local `pf.conf(5)` man page; only TCP/UDP packets can be associated with users, which is why the proto qualifier is explicit.
+  Rule order, bottom to top (last match wins): (1) the unqualified `block` drops everything outbound — a packet whose credential lookup fails matches only the block and is dropped instead of escaping; (2) `pass ... flags R/R no state` lets kernel-generated RSTs through so closed ports refuse instead of hang (RSTs carry no payload); (3–6) loopback passes, address-qualified to `127.0.0.0/8`/`::1` so own-external-IP hairpin traffic (which routes via lo0) stays blocked, with explicit `flags SA/SA` rules because pf auto-adds `flags S/SA` to TCP pass rules and kernel SYN-ACKs carry no socket credentials; (7–8) outbound passes for the **allowlist** — every local uid except `_splash`, enumerated at each jail-on via `dscl`. Why not simply `block ... user _splash`? pf's per-packet credential lookup **fails open** under non-blocking + concurrent connects (proven by tcpdump — see Residual risks), so a user-qualified blocklist is not fail-closed; the unqualified block plus allowlist is. Direct DNS packets (outbound UDP) are blocked; the brokered-resolution limitation is documented below.
 - The launcher additionally sets `HF_HUB_OFFLINE=1` and a clean environment.
-- `aegir jail test` proves it at runtime: a forked child drops to `_splash` and attempts TCP connects to `1.1.1.1:443` (must fail) and `127.0.0.1:9` (must get `ECONNREFUSED`, i.e. loopback passed pf), and diffs the pf block-rule packet counter.
+- `aegir jail on` flushes the pf state table first (`pfctl -F states`) so pre-jail states cannot bypass the fresh block rules.
+- `aegir jail test` proves it at runtime: the daemon spawns a probe process as `_splash` (posix_spawn — a forked child in a multithreaded daemon is unsafe) which runs an enforcement matrix: TCP connects to several external IPs, a hairpin connect to the machine's own external IP, a raw UDP DNS query, fresh-random-hostname DNS resolution (reported as a `[limitation]` row, see below), loopback positive controls (real data exchange with a daemon-side listener; a closed port must get `ECONNREFUSED`), and permission audits (the jailed process must get EACCES on root-only files; every data path must have no group/other bits while jailed). It also diffs the pf block-rule packet counter. Overall PASS requires every non-limitation row to pass.
 - pf on macOS is reference-counted: the daemon records whether *it* enabled pf (`pfctl -E`) and only disables it on jail-off if so (`pfctl -X`), so it never tears down someone else's pf usage.
 
 ### Brokered updates
@@ -44,11 +51,11 @@
 - `/var/db/aegir/cache` (incl. `cache/ssd`, the explicit SSD prefix/KV cache location injected by `aegir serve` when `--persistent-cache` is used), `tmp`, `home`: `_splash:_splash` `0700` in **both** jail states — they hold conversation-derived data (KV pages, states) and are never group/world readable. The launcher also points `TMPDIR` and `HOME` inside this tree, so Splash's temporary SSD cache and its default `~/Library/Caches/Splash` location both land inside the locked dirs.
 - `/var/db/aegir/models`: while the jail is **on**, dirs `0700` / files `0600` — no group/other bits at all, sudo required to read. While **off**, dirs `0750` / files `0640` (admin group may read; world never). The daemon re-applies this on every jail toggle, and the broker applies the jailed modes to models installed while the jail is up.
 - `/var/db/aegir/staging`, `state.json` (`0600`), `owner`, the serve plist (`0600`, holds the API key): root-only.
-- **Models execute as `_splash`** — any code a model file runs (e.g. pickle payloads) inherits the pf jail: user-based rules match every socket owned by `_splash`, regardless of which process created it. The launcher's environment scrub additionally blocks `DYLD_INSERT_LIBRARIES`-style injection.
+- **Models execute as `_splash`** — any code a model file runs (e.g. pickle payloads) inherits the pf jail: the unqualified block matches every outbound packet from any `_splash` process regardless of credential lookup. The launcher's environment scrub additionally blocks `DYLD_INSERT_LIBRARIES`-style injection.
 
 ### Logs need sudo, stats don't
 
-- Jail on → daemon `chmod 0700` on `/var/log/aegir` (root:wheel). Jail off → `0755`.
+- Jail on → daemon `chmod 0700` on `/var/log/aegir`. Jail off → `root:admin 0750` (admin group may read; world never).
 - `aegir logs` reads the directory directly — the filesystem is the access control; on `EACCES` it tells you to use sudo.
 - `aegir stats`, `aegir status`, `aegir logs --list`, and the menu bar app use the **stats socket** (`root:admin 0660`), which serves metadata only — including log file names/sizes, never contents.
 
@@ -65,9 +72,9 @@
 
 1. Caller must be root or the owner uid (read from the root-owned `owner` file, opened with `O_NOFOLLOW` and verified on the descriptor).
 2. Verifies the engine: `current` must be a root-owned symlink; the resolved entry point (`<version>/splash`) must be root-owned, not group/other-writable, and executable. For packaged Splash distributions (1.9+) that entry point is a root-owned wrapper script generated by the update broker; the whole engine tree beneath it is installed root:wheel with `go-w` applied recursively, so neither `_splash` nor any other non-root user can modify the CLI, the bundled Python, the native engine or its metallibs. Engine pins (sha256 + URL per version) ship in the repo `manifest.json` — verified against each release's own SHA256SUMS — and are merged into the root-owned `/Library/Aegir/manifest.json` at install; the broker refuses to install any version without a pin unless `--allow-unpinned` is passed (audit-logged, and the computed sha is recorded as the new pin).
-3. Builds the environment **from scratch** — fixed `PATH`/`HOME`/`TMPDIR`/`HF_HOME`/`HF_HUB_OFFLINE=1` etc., plus passthrough of only `SPLASH_*` and `HF_*` variables (read by Splash itself). `DYLD_*`/`LD_*` are never passed. This matters because the `exec` happens *after* the privilege drop, when dyld's setuid protections no longer apply — so the launcher itself must do the scrubbing. oMLX's `SPLASH_API_KEY` and `HF_HUB_CACHE` survive; `DYLD_INSERT_LIBRARIES` does not.
+3. Builds the environment **from scratch** — fixed `PATH`/`HOME`/`TMPDIR`/`HF_HOME`/`HF_HUB_OFFLINE=1` etc., plus passthrough of only `SPLASH_*` and `HF_*` variables (read by Splash itself). `DYLD_*`/`LD_*` are never passed. This matters because the `exec` happens *after* the privilege drop, when dyld's setuid protections no longer apply — so the launcher itself must do the scrubbing. Caller-provided `SPLASH_API_KEY` and `HF_HUB_CACHE` survive; `DYLD_INSERT_LIBRARIES` does not.
 4. Drops privileges irreversibly: `setgroups(0, NULL)` → `setgid` → `setuid`, every return value checked, post-drop verification, `_exit(1)` on any failure. `umask(077)` before exec.
-5. `execve`s the engine with the caller's argv unchanged — so process-group semantics (oMLX's watchdog, signals) are identical to running Splash directly.
+5. `execve`s the engine with the caller's argv unchanged — so process-group semantics (the caller's watchdog, signals) are identical to running Splash directly.
 
 The binary is installed `root:wheel 4755` — only root can modify it.
 

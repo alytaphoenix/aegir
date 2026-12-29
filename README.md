@@ -6,7 +6,7 @@ Named for Ægir, the Norse sea jötunn who kept the gods in his hall.
 
 ## What you get
 
-- **Network jail**: Splash runs as a dedicated, hidden service user `_splash`; a pf anchor (`com.aegir.jail`) blocks all of that user's outbound traffic except loopback. DNS, telemetry, model phone-home — everything is dropped, and the pf rule counters prove it.
+- **Network jail**: Splash runs as a dedicated, hidden service user `_splash`; a pf anchor (`com.aegir.jail`) blocks all outbound traffic except loopback and an allowlist of every other local user. The block is **fail-closed** (unqualified — it matches packets even when pf's credential lookup fails, a real macOS pf escape we found and fixed). DNS, telemetry, model phone-home — everything is dropped, and the pf rule counters prove it.
 - **Brokered updates**: the root daemon (`aegird`) downloads engine releases and Hugging Face models on your behalf, verifies sha256 against root-owned pins, and installs them into the locked store. The jailed process never touches the network, not even for updates.
 - **Locked caches and models**: `/var/db/aegir/cache` (incl. the SSD cache) is `_splash`-only (`0700`) in both jail states; the model store is sudo-only (`0700`/`0600`) while the jail is up, admin-readable (`0750`/`0640`) only when it's down — no world access anywhere.
 - **Logs need sudo, stats don't**: while the jail is on, `/var/log/aegir` is `0700 root:wheel`. The stats Unix socket stays readable by admin users either way.
@@ -22,20 +22,26 @@ Named for Ægir, the Norse sea jötunn who kept the gods in his hall.
 | `aegir` | you | CLI: status, stats, jail on/off/test, logs, updates, models |
 | `AegirBar` | you | Menu bar extra: live jail status, toggle, stats window |
 | `aegir-splash` | setuid root → drops to `_splash` | Minimal C launcher (~150 lines of logic): verifies caller + engine binary, scrubs the environment, drops privileges irreversibly, execs the real `splash` |
-| pf anchor `com.aegir.jail` | kernel | `block out from user _splash to any` + `pass out on lo0` |
+| pf anchor `com.aegir.jail` | kernel | fail-closed ruleset: unqualified `block drop out` for tcp/udp/icmp, then pass rules for kernel control-plane packets, address-qualified loopback, and an allowlist of all local uids except `_splash` |
 
 See [DESIGN.md](DESIGN.md) for the full architecture and [SECURITY.md](SECURITY.md) for the threat model.
 
 ## Install
 
-Requirements: macOS 14+ on Apple Silicon, Xcode (or CLT) for `swift build`, and Splash installed (e.g. `brew install incoai/tap/splash`) — or let the broker fetch it after install.
+Requirements: an Apple Silicon Mac, Xcode (or CLT) for `swift build`. macOS 26+ for current Splash engines (1.9+); aegir itself builds with a macOS 14 deployment target. No prior Splash install needed — the broker fetches the pinned engine itself.
 
 ```bash
-git clone <this repo> aegir && cd aegir
+git clone https://github.com/alytaphoenix/aegir.git && cd aegir
 sudo ./Scripts/install.sh          # add --jail-on to enable the jail immediately
 ```
 
-The installer is idempotent: it creates the `_splash` user/group, the directory tree with locked permissions, imports your existing `splash` binary into the engine store (pinning its sha256 in the root-owned manifest), adds one anchor line to `/etc/pf.conf` (backed up first), installs the launchd daemon, and starts it.
+The installer is idempotent: it creates the `_splash` user/group, the directory tree with locked permissions, merges the repo's verified engine pins into the root-owned manifest, adds one anchor line to `/etc/pf.conf` (backed up first), installs the launchd daemon, and starts it. If no engine is installed yet it imports an existing `splash` binary; otherwise it leaves your engine alone (never downgrades on reinstall). Then fetch the engine:
+
+```bash
+aegir update engine       # download + sha256-verify + install the pinned Splash
+aegir jail on             # enable the jail
+aegir jail test           # prove it holds (overall: PASS)
+```
 
 ## Usage
 
@@ -47,11 +53,14 @@ aegir jail off            # disable it
 aegir jail test           # enforcement matrix: every egress vector must be blocked (TCP/UDP/DNS/hairpin), loopback must work
 aegir logs                # needs sudo while the jail is on
 aegir logs --list         # log file metadata without sudo (via the stats socket)
-aegir update check        # engine + model update status
+aegir update check        # engine + per-model update status (installed commit vs Hub HEAD)
 aegir update engine       # download + verify + install the latest Splash
 aegir update model mlx-community/Qwen3.8-27B-4bit   # also auto-installs its small DFlash2 draft
-aegir models list
-aegir serve --model mlx-community/Qwen3.8-27B-4bit   # run + serve inside the jail (Ctrl-C stops)
+aegir update model unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M   # :VARIANT picks one quant of a multi-quant repo
+aegir update models       # refresh every installed model
+aegir models list         # installed models
+aegir models available    # curated model list from the engine, with FITS / FITS NOW columns vs this Mac's memory
+aegir serve --model mlx-community/Qwen3.8-27B-4bit   # run + serve inside the jail (background launchd job)
 ```
 
 `aegir update model` automatically installs the DFlash2 speculative-decoding draft your model family needs (pass `--no-draft` to skip), and `aegir serve` pre-flights the store so a missing model or draft is reported with the exact install command instead of an engine error.
@@ -119,4 +128,4 @@ The socket protocol (NDJSON over Unix sockets) is specified in [DESIGN.md](DESIG
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE).

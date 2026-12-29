@@ -51,7 +51,7 @@ Named for Ægir, the Norse jötunn of the sea who brewed ale for the gods — an
 
 ## The `_splash` service account
 
-Created at install time via `dscl`: hidden (uid in 200–499), shell `/usr/bin/false`, locked password, home `/var/db/aegir/home`, primary group `_splash`. Splash runs as this user, which is what makes pf's `user` keyword able to identify its traffic — pf filters by user/interface/port, not by process name.
+Created at install time via `dscl`: hidden (uid in 200–499), shell `/usr/bin/false`, locked password, home `/var/db/aegir/home`, primary group `_splash`. Splash runs as this user. The jail's pass rules allowlist every local uid *except* `_splash`, so the dedicated account is what separates the jailed engine's traffic from everyone else's — pf filters by user/interface/port, not by process name.
 
 ## Filesystem layout
 

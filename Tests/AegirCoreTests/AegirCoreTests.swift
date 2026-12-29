@@ -621,12 +621,15 @@ final class SuggestedModelsTests: XCTestCase {
     }
 
     func testParseRealEngineFile() throws {
-        // The list shipped inside the 1.9.3 engine tree (kept in the repo
-        // test fixtures would drift; parse the real file when present).
-        let path = "/tmp/splash-193/splash-1.9.3-arm64-macos26/install/suggested-models.tsv"
+        // Opt-in: point AEGIR_ENGINE_TREE at an extracted Splash release
+        // tree to validate the parser against the real shipped list.
+        guard let root = ProcessInfo.processInfo.environment["AEGIR_ENGINE_TREE"] else {
+            throw XCTSkip("set AEGIR_ENGINE_TREE to an extracted engine tree to run")
+        }
+        let path = SuggestedModels.filePath(inEngineTree: root)
         guard let data = FileManager.default.contents(atPath: path),
               let text = String(data: data, encoding: .utf8) else {
-            throw XCTSkip("engine tree not present")
+            throw XCTSkip("no suggested-models.tsv in \(root)")
         }
         let models = SuggestedModels.parse(tsv: text)
         XCTAssertGreaterThan(models.count, 20)
@@ -688,9 +691,8 @@ final class EngineLayoutTests: XCTestCase {
     }
 
     func testDetectRealEngineTree() throws {
-        let root = "/tmp/splash-193/splash-1.9.3-arm64-macos26"
-        guard FileManager.default.fileExists(atPath: root) else {
-            throw XCTSkip("engine tree not present")
+        guard let root = ProcessInfo.processInfo.environment["AEGIR_ENGINE_TREE"] else {
+            throw XCTSkip("set AEGIR_ENGINE_TREE to an extracted engine tree to run")
         }
         XCTAssertEqual(EngineLayout.detect(at: root), .packagedPython)
     }
