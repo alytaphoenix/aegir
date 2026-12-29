@@ -623,6 +623,46 @@ public enum ModelID {
     }
 }
 
+// MARK: - Memory info (vm_stat parsing)
+
+/// Pure parsing of `vm_stat` output, so the available-memory calculation is
+/// unit-testable. The daemon runs vm_stat and feeds the text here.
+public enum VMStat {
+    /// Page size declared in the vm_stat header ("page size of 16384 bytes").
+    public static func pageSize(_ text: String) -> Int? {
+        guard let range = text.range(of: "page size of ") else { return nil }
+        let digits = text[range.upperBound...].prefix(while: { $0.isNumber })
+        return Int(digits)
+    }
+
+    /// Pages that can satisfy a new large allocation right now:
+    /// free + inactive + speculative + purgeable (file-backed, reclaimable).
+    /// Active and wired pages are in use and not counted.
+    public static func availablePages(_ text: String) -> Int? {
+        var total = 0
+        var found = false
+        for key in ["Pages free:", "Pages inactive:", "Pages speculative:", "Pages purgeable:"] {
+            guard let range = text.range(of: key) else { continue }
+            let rest = text[range.upperBound...]
+            let digits = rest.drop(while: { $0 == " " || $0 == "\t" })
+                .prefix(while: { $0.isNumber })
+            guard let value = Int(digits) else { continue }
+            total += value
+            found = true
+        }
+        return found ? total : nil
+    }
+
+    /// Available memory in whole GB (GiB) from vm_stat text, nil on parse
+    /// failure.
+    public static func availableGB(_ text: String) -> Int? {
+        guard let pages = availablePages(text), let size = pageSize(text), size > 0 else {
+            return nil
+        }
+        return (pages * size) / (1024 * 1024 * 1024)
+    }
+}
+
 // MARK: - Protocol
 
 /// Commands understood by the daemon. Raw values are the wire names.

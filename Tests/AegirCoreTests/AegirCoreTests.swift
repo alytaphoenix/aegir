@@ -729,3 +729,62 @@ final class ModelRecordTests: XCTestCase {
         XCTAssertEqual(decoded.modelID, record.modelID)
     }
 }
+
+final class VMStatTests: XCTestCase {
+    let sample = """
+    Mach Virtual Memory Statistics: (page size of 16384 bytes)
+    Pages free:                                  1412130.
+    Pages active:                                1006840.
+    Pages inactive:                               955755.
+    Pages speculative:                            409681.
+    Pages throttled:                                   0.
+    Pages wired down:                             223079.
+    Pages purgeable:                               64525.
+    "Translation faults":                     3966274786.
+    Pages copy-on-write:                        163976251.
+    """
+
+    func testPageSize() {
+        XCTAssertEqual(VMStat.pageSize(sample), 16384)
+        XCTAssertNil(VMStat.pageSize("no header here"))
+    }
+
+    func testAvailablePagesSumsFreeAndReclaimable() {
+        // free + inactive + speculative + purgeable; active/wired excluded.
+        XCTAssertEqual(VMStat.availablePages(sample),
+                       1412130 + 955755 + 409681 + 64525)
+    }
+
+    func testAvailableGB() {
+        let pages = 1412130 + 955755 + 409681 + 64525
+        XCTAssertEqual(VMStat.availableGB(sample), pages * 16384 / (1024 * 1024 * 1024))
+    }
+
+    func testAvailableGBRealVMStat() throws {
+        // Parse this machine's live vm_stat when running on macOS.
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/vm_stat")
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        try task.run()
+        task.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw XCTSkip("vm_stat unavailable")
+        }
+        let gb = VMStat.availableGB(text)
+        XCTAssertNotNil(gb)
+        // Sanity: available must be positive and below total physical memory.
+        var memsize: Int64 = 0
+        var length = MemoryLayout<Int64>.size
+        XCTAssertEqual(sysctlbyname("hw.memsize", &memsize, &length, nil, 0), 0)
+        let totalGB = Int(memsize / (1024 * 1024 * 1024))
+        XCTAssertGreaterThan(gb!, 0)
+        XCTAssertLessThanOrEqual(gb!, totalGB)
+    }
+
+    func testMalformedInput() {
+        XCTAssertNil(VMStat.availablePages("garbage"))
+        XCTAssertNil(VMStat.availableGB("garbage"))
+    }
+}

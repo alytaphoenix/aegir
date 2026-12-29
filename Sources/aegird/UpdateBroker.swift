@@ -111,11 +111,15 @@ public struct ModelsAvailableResult: Codable, Sendable {
     public var source: String
     public var engineVersion: String?
     public var machineMemoryGB: Int?
+    /// Free + reclaimable memory right now (vm_stat), whole GB.
+    public var machineAvailableGB: Int?
 
     public init(models: [SuggestedModel], source: String,
-                engineVersion: String?, machineMemoryGB: Int?) {
+                engineVersion: String?, machineMemoryGB: Int?,
+                machineAvailableGB: Int? = nil) {
         self.models = models; self.source = source
         self.engineVersion = engineVersion; self.machineMemoryGB = machineMemoryGB
+        self.machineAvailableGB = machineAvailableGB
     }
 }
 
@@ -594,10 +598,17 @@ public final class UpdateBroker: @unchecked Sendable {
         if sysctlbyname("hw.memsize", &memsize, &length, nil, 0) == 0, memsize > 0 {
             memoryGB = Int(memsize / (1024 * 1024 * 1024))
         }
-        logger.broker("models.available: \(models.count) suggestions from \(tsvPath)")
+        // Available right now: free + reclaimable pages per vm_stat.
+        var availableGB: Int?
+        let vmStat = ProcessUtils.run("/usr/bin/vm_stat", [], timeout: 10)
+        if vmStat.exitCode == 0 {
+            availableGB = VMStat.availableGB(vmStat.stdout)
+        }
+        logger.broker("models.available: \(models.count) suggestions from \(tsvPath) (total \(memoryGB ?? 0) GB, available \(availableGB ?? 0) GB)")
         return try jsonValue(ModelsAvailableResult(models: models, source: tsvPath,
                                                    engineVersion: AegirUtil.installedEngineVersion(),
-                                                   machineMemoryGB: memoryGB))
+                                                   machineMemoryGB: memoryGB,
+                                                   machineAvailableGB: availableGB))
     }
 
     // MARK: - GitHub helpers

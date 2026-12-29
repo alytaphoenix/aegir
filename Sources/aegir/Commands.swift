@@ -164,6 +164,7 @@ private struct ModelsAvailablePayload: Decodable {
     var source: String?
     var engineVersion: String?
     var machineMemoryGB: Int?
+    var machineAvailableGB: Int?
 }
 
 private struct PingPayload: Decodable {
@@ -699,24 +700,41 @@ enum Commands {
             print("no suggested models in the installed engine")
             return
         }
+        var header = "suggested models"
         if let version = payload.engineVersion {
-            print("suggested models (engine \(version))" +
-                  (payload.machineMemoryGB.map { " — this Mac has \($0) GB" } ?? ""))
+            header += " (engine \(version))"
         }
+        if let total = payload.machineMemoryGB {
+            header += " — this Mac has \(total) GB total"
+            if let available = payload.machineAvailableGB {
+                header += ", \(available) GB available now"
+            }
+        }
+        print(header)
+        let total = payload.machineMemoryGB
+        let available = payload.machineAvailableGB
         let rows = models.map { model in
             let fits: String
-            if let need = model.minMemoryGB, let have = payload.machineMemoryGB {
+            if let need = model.minMemoryGB, let have = total {
                 fits = need <= have ? "yes" : "no"
             } else {
                 fits = "?"
             }
+            let fitsNow: String
+            if let need = model.minMemoryGB, let have = available {
+                fitsNow = need <= have ? "yes" : "no"
+            } else {
+                fitsNow = "?"
+            }
             return [model.id ?? "?", model.name ?? "",
                     model.minMemoryGB.map { "\($0) GB" } ?? "?",
                     model.sizeGB.map { "\($0) GB" } ?? "?",
-                    fits, model.about ?? ""]
+                    fits, fitsNow, model.about ?? ""]
         }
-        printTable(headers: ["MODEL", "NAME", "MIN RAM", "DOWNLOAD", "FITS", "ABOUT"], rows: rows)
+        printTable(headers: ["MODEL", "NAME", "MIN RAM", "DOWNLOAD", "FITS", "FITS NOW", "ABOUT"], rows: rows)
         print("")
+        print("FITS      — model's minimum RAM vs this Mac's total memory")
+        print("FITS NOW  — vs memory free + reclaimable right now (changes as apps open/quit)")
         print("install one:  aegir update model OWNER/REPO[:VARIANT]")
         print("serve it:     aegir serve --model OWNER/REPO[:VARIANT]")
     }
