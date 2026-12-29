@@ -1,5 +1,9 @@
 # Aegir
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](https://github.com/alytaphoenix/aegir/blob/main/LICENSE)
+
+![aegir header](.github/header.gif)
+
 A pf (packet filter) **jail around the [Splash](https://github.com/incoai/splash) inference engine** on macOS. When the jail is on, Splash cannot send any data to the internet — loopback only — while you still get brokered model/engine updates, live stats without sudo, and logs that require sudo.
 
 Named for Ægir, the Norse sea jötunn who kept the gods in his hall.
