@@ -128,15 +128,22 @@ final class PFRulesTests: XCTestCase {
         // failed credential lookup still matches it and gets dropped.
         XCTAssertTrue(text.contains("block drop out proto { tcp, udp, icmp, ipv6-icmp } all"))
         XCTAssertFalse(text.contains("block drop out proto tcp all user"))
+        // Kernel control plane: RSTs pass unqualified (no state), loopback
+        // SYN-ACKs pass on lo0 only (external listeners of _splash cannot
+        // complete inbound-driven handshakes).
+        XCTAssertTrue(text.contains("pass out proto tcp all flags R/R no state"))
+        XCTAssertTrue(text.contains("pass out on lo0 inet proto tcp from 127.0.0.0/8 to 127.0.0.0/8 flags SA/SA"))
+        XCTAssertTrue(text.contains("pass out on lo0 inet6 proto tcp from ::1 to ::1 flags SA/SA"))
         // Loopback pass is credential-independent (no user qualifier) and
         // address-qualified (own-external-IP hairpin via lo0 stays blocked).
         XCTAssertTrue(text.contains("pass out on lo0 inet proto { tcp, udp, icmp } from 127.0.0.0/8 to 127.0.0.0/8"))
         XCTAssertTrue(text.contains("pass out on lo0 inet6 proto { tcp, udp, ipv6-icmp } from ::1 to ::1"))
-        // Allowlist pass carries the enumerated uids.
+        // Allowlist passes carry the enumerated uids.
+        XCTAssertTrue(text.contains("pass out proto tcp all flags SA/SA user { 0, 65, 501 }"))
         XCTAssertTrue(text.contains("pass out proto { tcp, udp, icmp, ipv6-icmp } all user { 0, 65, 501 }"))
         // block must come before pass (last-match-wins semantics)
         let blockIdx = text.range(of: "block drop out proto")!.lowerBound
-        let passIdx = text.range(of: "pass out on lo0")!.lowerBound
+        let passIdx = text.range(of: "pass out proto tcp all flags R/R")!.lowerBound
         XCTAssertLessThan(blockIdx, passIdx)
         // pf's lexer is byte-oriented: keep the generated file pure ASCII.
         XCTAssertTrue(text.unicodeScalars.allSatisfy { $0.isASCII })

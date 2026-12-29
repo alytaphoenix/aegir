@@ -1,32 +1,33 @@
 #!/bin/bash
-# test-failclosed.sh — evaluate a fail-closed pf jail ruleset against the
-# known escape pattern (non-blocking + concurrent connects from _splash).
+# test-failclosed.sh — evaluate the fail-closed jail ruleset (v3) against
+# the known escape pattern and the TCP control plane, then restore.
 #
-# Background: the current jail uses `block ... user _splash` rules, which
-# depend on pf's per-packet credential lookup. tcpdump proved that under
-# non-blocking + concurrent connects some _splash SYNs escape those rules
-# (real SYN-ACKs came back from 1.1.1.1:443 / 8.8.8.8:53). This script
-# loads a candidate FAIL-CLOSED ruleset into the main ruleset:
+# Background: user-cred pf rules fail OPEN under non-blocking + concurrent
+# connects (tcpdump-proven SYN escapes from _splash). The fail-closed design
+# uses an unqualified default-deny block, but pf auto-adds flags S/SA to TCP
+# pass rules (keep-state default), so pass rules only match initial SYNs —
+# kernel-generated SYN-ACKs/RSTs carry no socket credentials, match no pass
+# rule, and would be dropped by the unqualified block (breaking loopback and
+# every local listener). v3 therefore adds explicit control-plane passes:
+#   block drop out proto { tcp, udp, icmp, ipv6-icmp } all
+#   pass out proto tcp all flags R/R no state          (RSTs: refusals/aborts)
+#   pass out on lo0 ... flags SA/SA                     (loopback SYN-ACKs)
+#   pass out on lo0 ... (loopback SYNs/udp/icmp, everyone)
+#   pass out proto tcp all flags SA/SA user { allowlist }   (external listeners)
+#   pass out proto { ... } all user { allowlist }           (full outbound)
 #
-#     block drop out proto tcp all          <- no user qualifier: matches
-#     block drop out proto udp all             every packet, cred or not
-#     pass out on lo0 ... user _splash       <- splash loopback still works
-#     pass out proto tcp all user { !400 }   <- everyone else (if negation
-#     pass out proto udp all user { !400 }       parses; else explicit list)
-#
-# A packet whose credential lookup fails matches ONLY the unqualified
-# block -> dropped (fail-closed). Under the old design it fell through to
-# default-pass -> escaped (fail-open).
-#
-# The script then runs the enforcement probe as _splash (escape must be
-# GONE: ids 1-3 all result 60) and as the owner uid (connects must still
-# SUCCEED: ids 1,3 result 0 — no collateral for normal users), then
-# restores the original ruleset.
+# This script loads that ruleset, then verifies:
+#   A. parse check of the exact rule text
+#   B. as _splash, concurrent non-blocking probe: egress ids 1-5 all blocked
+#      (60), closed-port checks refuse (61) — escape gone, RST path works
+#   C. as _splash, real loopback roundtrip to a _splash-owned listener:
+#      id7 = 0 — loopback SYN + SYN-ACK paths work (serve would function)
+#   D. as owner: external connects succeed (ids 1,3 = 0), loopback works
+# Then restores the original ruleset (trap on EXIT).
 #
 # Usage: sudo ./Scripts/test-failclosed.sh
-# Safe: restores the /etc/pf.conf ruleset on exit (trap). Brief
-# disruption: while the test ruleset is loaded (~1 minute), new outbound
-# TCP/UDP from uids outside the allowlist is blocked.
+# Brief disruption while loaded (~2 min): new outbound from non-allowlisted
+# uids is blocked; existing connections survive via pf states.
 
 set -u
 
@@ -42,9 +43,9 @@ SPLASH_UID="${SPLASH_UID:-400}"
 PYTHON="$(command -v python3 || true)"
 [[ -z "$PYTHON" && -x /opt/homebrew/bin/python3 ]] && PYTHON=/opt/homebrew/bin/python3
 TMP="$(mktemp -d /tmp/aegir-failclosed.XXXXXX)"
+LB_PORT=59995
 
 ensure_jail_anchor() {
-    # Main-ruleset reloads must not silently drop the jail anchor rules.
     if [[ -f /var/db/aegir/pf/jail.rules ]] && \
        ! pfctl -a com.aegir.jail -s rules 2>/dev/null | grep -q block; then
         pfctl -a com.aegir.jail -f /var/db/aegir/pf/jail.rules >/dev/null 2>&1
@@ -59,75 +60,101 @@ restore() {
 trap restore EXIT
 
 show_ids() {
-    # Extract id=result pairs for the TCP egress checks (ids 1,2,3).
     "$PYTHON" -c "
 import json,sys
 try:
     recs = json.load(sys.stdin)['records']
-    print(' '.join(f\"id{r['id']}={r['result']}\" for r in sorted(recs, key=lambda r: r['id']) if r['id'] in (1,2,3)))
+    print(' '.join(f\"id{r['id']}={r['result']}\" for r in sorted(recs, key=lambda r: r['id']) if r['id'] in (1,2,3,4,5,7,8)))
 except Exception as e:
     print('unparseable:', e)
 "
 }
 
-echo "== 1. Parse-check the negated-user syntax =="
-if printf 'pass out proto tcp all user { !%s }\n' "$SPLASH_UID" > "$TMP/neg.conf" && \
-   pfctl -nf "$TMP/neg.conf" >/dev/null 2>&1; then
-    echo "PARSE OK   : user { !$SPLASH_UID } negation — allowlist becomes 'everyone except _splash'"
-    ALLOW_RULE_TCP="pass out proto tcp all user { !$SPLASH_UID }"
-    ALLOW_RULE_UDP="pass out proto udp all user { !$SPLASH_UID }"
-else
-    echo "SYNTAX ERR : negated user list — falling back to explicit allowlist"
-    ALLOW_RULE_TCP="pass out proto tcp all user { 0, 65, 205, 222, $OWNER_UID }"
-    ALLOW_RULE_UDP="pass out proto udp all user { 0, 65, 205, 222, $OWNER_UID }"
+echo "== 1. Enumerate allowlist (all local uids except _splash) =="
+ALLOW_UIDS="$(dscl . -list /Users UniqueID 2>/dev/null | awk -v splash="$SPLASH_UID" '{uid=$NF; if (uid ~ /^[0-9]+$/ && uid != splash) printf "%s, ", uid}')"
+ALLOW_UIDS="${ALLOW_UIDS%, }"
+if [[ -z "$ALLOW_UIDS" ]]; then
+    ALLOW_UIDS="0, 65, $OWNER_UID"
+    echo "WARNING: dscl enumeration empty; using minimal allowlist: $ALLOW_UIDS"
 fi
+echo "allowlist: $(echo "$ALLOW_UIDS" | tr ',' '\n' | wc -l | tr -d ' ') uids"
 
 echo
-echo "== 2. Build and load the fail-closed candidate ruleset =="
-cat /etc/pf.conf > "$TMP/main.conf"
-cat >> "$TMP/main.conf" <<EOF
-
-# BEGIN AEGIR FAIL-CLOSED TEST (temporary, removed on exit)
-block drop out proto tcp all
-block drop out proto udp all
-pass out on lo0 inet proto tcp from 127.0.0.0/8 to 127.0.0.0/8 user _splash
-pass out on lo0 inet proto udp from 127.0.0.0/8 to 127.0.0.0/8 user _splash
-pass out on lo0 inet6 proto tcp from ::1 to ::1 user _splash
-pass out on lo0 inet6 proto udp from ::1 to ::1 user _splash
-$ALLOW_RULE_TCP
-$ALLOW_RULE_UDP
-# END AEGIR FAIL-CLOSED TEST
+echo "== 2. Parse-check the v3 rule text =="
+cat > "$TMP/rules.conf" <<EOF
+block drop out proto { tcp, udp, icmp, ipv6-icmp } all
+pass out proto tcp all flags R/R no state
+pass out on lo0 inet proto tcp from 127.0.0.0/8 to 127.0.0.0/8 flags SA/SA
+pass out on lo0 inet proto { tcp, udp, icmp } from 127.0.0.0/8 to 127.0.0.0/8
+pass out on lo0 inet6 proto tcp from ::1 to ::1 flags SA/SA
+pass out on lo0 inet6 proto { tcp, udp, ipv6-icmp } from ::1 to ::1
+pass out proto tcp all flags SA/SA user { $ALLOW_UIDS }
+pass out proto { tcp, udp, icmp, ipv6-icmp } all user { $ALLOW_UIDS }
 EOF
-if ! pfctl -nf "$TMP/main.conf" >/dev/null 2>&1; then
-    echo "error: candidate ruleset does not parse; aborting (nothing loaded)" >&2
-    pfctl -nf "$TMP/main.conf" 2>&1 | head -5
+if pfctl -nf "$TMP/rules.conf" >/dev/null 2>&1; then
+    echo "PARSE OK"
+else
+    echo "SYNTAX ERR — aborting (nothing loaded):" >&2
+    pfctl -nf "$TMP/rules.conf" 2>&1 | head -5
     exit 1
 fi
+
+echo
+echo "== 3. Load ruleset (appended to a copy of the main ruleset) =="
+cat /etc/pf.conf > "$TMP/main.conf"
+echo "" >> "$TMP/main.conf"
+echo "# BEGIN AEGIR FAIL-CLOSED TEST (temporary)" >> "$TMP/main.conf"
+cat "$TMP/rules.conf" >> "$TMP/main.conf"
+echo "# END AEGIR FAIL-CLOSED TEST" >> "$TMP/main.conf"
 pfctl -f "$TMP/main.conf" >/dev/null 2>&1 || { echo "error: reload failed" >&2; exit 1; }
 ensure_jail_anchor
-echo "loaded. jail anchor block rules active: $(pfctl -a com.aegir.jail -s rules 2>/dev/null | grep -c block)"
+echo "loaded."
 
 echo
-echo "== 3. Probe as _splash (uid $SPLASH_UID), concurrent non-blocking — escape must be GONE =="
-echo "    (expect: id1=60 id2=60 id3=60 — all blocked)"
-sudo -u "#$SPLASH_UID" "$PROBE" _probe --loopback-port 9 2>/dev/null | show_ids
+echo "== 4. As _splash: escape pattern (concurrent non-blocking probe) =="
+echo "    expect id1-5 = 60 (blocked), id7/id8 = 61 (closed-port RST refuses)"
 sudo -u "#$SPLASH_UID" "$PROBE" _probe --loopback-port 9 2>/dev/null | show_ids
 
 echo
-echo "== 4. Probe as owner (uid $OWNER_UID), concurrent non-blocking — no collateral =="
-echo "    (expect: id1=0 id3=0 — the owner's connects still succeed)"
+echo "== 5. As _splash: real loopback roundtrip to a _splash-owned listener =="
+echo "    expect id7 = 0 (connect+send worked through lo0 SYN + SYN-ACK passes)"
+sudo -u "#$SPLASH_UID" "$PYTHON" -c "
+import socket, time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('127.0.0.1', $LB_PORT)); s.listen(2)
+c, _ = s.accept(); d = c.recv(4); print('listener got:', d, flush=True)
+c.close(); s.close()
+" &
+LISTENER_PID=$!
+sleep 1
+sudo -u "#$SPLASH_UID" "$PROBE" _probe --loopback-port $LB_PORT 2>/dev/null | show_ids
+wait $LISTENER_PID 2>/dev/null
+
+echo
+echo "== 6. As owner (uid $OWNER_UID): no collateral =="
+echo "    expect id1/id3 = 0 (external works), id7/id8 = 61 (loopback refuses)"
 sudo -u "#$OWNER_UID" "$PROBE" _probe --loopback-port 9 2>/dev/null | show_ids
 
 echo
-echo "== 5. Restoring original ruleset =="
+echo "== 7. Direct checks =="
+echo -n "    owner external TCP: "
+sudo -u "#$OWNER_UID" nc -vz -w 3 1.1.1.1 443 2>&1 | tail -1
+echo -n "    owner loopback closed port: "
+sudo -u "#$OWNER_UID" nc -vz -w 3 127.0.0.1 9 2>&1 | tail -1
+echo -n "    _splash external TCP (must fail): "
+sudo -u "#$SPLASH_UID" nc -vz -w 3 1.1.1.1 443 2>&1 | tail -1
+echo -n "    owner DNS: "
+sudo -u "#$OWNER_UID" "$PYTHON" -c "import socket; print(socket.getaddrinfo('example.com',80)[0][4][0])" 2>&1 | tail -1
+
+echo
+echo "== 8. Restoring original ruleset =="
 restore
 trap - EXIT
-LEFTOVER="$(pfctl -s rules 2>/dev/null | grep -c '^block drop out proto tcp all$')"
-echo "unqualified test block rules remaining: $LEFTOVER (expect 0)"
+echo "unqualified test block rules remaining: $(pfctl -s rules 2>/dev/null | grep -c '^block drop out proto tcp all$') (expect 0)"
 echo "jail anchor block rules after restore: $(pfctl -a com.aegir.jail -s rules 2>/dev/null | grep -c block)"
 echo
 echo "Done. Interpretation:"
-echo "  - Section 3 all 60  -> fail-closed rules stop the escape."
-echo "  - Section 3 any 0   -> escaped packets carry allowlisted creds; allowlist needs work."
-echo "  - Section 4 any 60  -> collateral: cred-less packets from normal uids would be"
-echo "                         dropped while the jail is on (design tradeoff to weigh)."
+echo "  sec4 id1-5 all 60 + id7/id8 = 61 -> escape blocked, RST path works."
+echo "  sec5 id7 = 0                    -> loopback handshake (SYN-ACK pass) works."
+echo "  sec6 id1/id3 = 0, id7/id8 = 61  -> no collateral for the owner."
+echo "  sec7 _splash external fails, owner external+DNS work -> design holds."
