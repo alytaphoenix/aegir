@@ -449,6 +449,27 @@ public enum AegirUtil {
     public static func modelStoreModes(jailed: Bool) -> (dir: UInt16, file: UInt16) {
         jailed ? (0o700, 0o600) : (0o750, 0o640)
     }
+
+    /// The engine version currently installed, detected from the `current`
+    /// symlink target (the version directory name) — not from persisted
+    /// state, so a manual symlink flip or a failed update cannot leave
+    /// status lying. Nil when no engine is installed or the entry point
+    /// is missing.
+    public static func installedEngineVersion() -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let n = AegirPaths.currentEngineSymlink.withCString { path in
+            readlink(path, &buffer, buffer.count - 1)
+        }
+        guard n > 0 else { return nil }
+        let target = String(cString: buffer)
+        let version = (target as NSString).lastPathComponent
+        guard !version.isEmpty, version != "/" else { return nil }
+        let entry = ((AegirPaths.enginesDir as NSString)
+            .appendingPathComponent(version) as NSString)
+            .appendingPathComponent("splash")
+        guard FileManager.default.isExecutableFile(atPath: entry) else { return nil }
+        return version
+    }
 }
 
 // MARK: - Background serve plist
@@ -541,6 +562,67 @@ public enum DraftModels {
     }
 }
 
+// MARK: - Model IDs (OWNER/REPO[:VARIANT]) and file filtering
+
+/// Parsing and validation for the model IDs `splash serve --model` takes:
+/// `owner/repo` for one-quant-per-repo (MLX) models, `owner/repo:VARIANT`
+/// for multi-quant GGUF repos where the variant selects the weight files.
+public enum ModelID {
+    /// Split `owner/repo[:variant]` into its repo and variant parts.
+    /// Nil when either part is invalid (same charset rules as repo names:
+    /// alnum plus - _ ., no "..", no "/", no empty parts).
+    public static func split(_ value: String) -> (repo: String, variant: String?)? {
+        let parts = value.split(separator: ":", maxSplits: 1,
+                                 omittingEmptySubsequences: false)
+        guard parts.count <= 2 else { return nil }
+        let repo = String(parts[0])
+        guard AegirUtil.isValidRepoName(repo) else { return nil }
+        if parts.count == 1 { return (repo, nil) }
+        let variant = String(parts[1])
+        let allowed = CharacterSet(charactersIn:
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
+        guard !variant.isEmpty, !variant.contains(".."), !variant.contains("/"),
+              variant.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+        return (repo, variant)
+    }
+
+    public static func isValid(_ value: String) -> Bool {
+        split(value) != nil
+    }
+
+    /// Extensions treated as weight files when filtering a repo down to one
+    /// variant (anything else is metadata and always kept).
+    public static let weightExtensions: Set<String> = [
+        "gguf", "safetensors", "bin", "pt", "pth", "ckpt",
+        "onnx", "mlmodel", "mlpackage", "tflite", "pdmodel", "npz", "h5",
+    ]
+
+    /// Files that are not weights by extension but are large enough to be
+    /// payload anyway (bytes).
+    public static let largeFileThreshold = 128 * 1024 * 1024
+
+    public static func isWeightFile(path: String, size: Int?) -> Bool {
+        let ext = (path as NSString).pathExtension.lowercased()
+        if weightExtensions.contains(ext) { return true }
+        if let size = size, size > largeFileThreshold { return true }
+        return false
+    }
+
+    /// Filter a repo file listing down to one GGUF variant: keep files whose
+    /// path contains the variant token (case-insensitive — covers flat
+    /// layouts, split files and variant-named folders) plus all metadata
+    /// files. Weight files that match no variant are dropped so a multi-quant
+    /// repo does not download every quant.
+    public static func filterFiles(_ files: [(path: String, size: Int?)],
+                                   variant: String) -> [(path: String, size: Int?)] {
+        let needle = variant.lowercased()
+        return files.filter { file in
+            file.path.lowercased().contains(needle)
+                || !isWeightFile(path: file.path, size: file.size)
+        }
+    }
+}
+
 // MARK: - Protocol
 
 /// Commands understood by the daemon. Raw values are the wire names.
@@ -552,7 +634,9 @@ public enum AegirCommand: String, Codable, Sendable {
     case updateCheck = "update.check"
     case updateEngine = "update.engine"
     case updateModel = "update.model"
+    case updateModels = "update.models"
     case modelsList = "models.list"
+    case modelsAvailable = "models.available"
     case serveStart = "serve.start"
     case serveStop = "serve.stop"
 
@@ -560,8 +644,9 @@ public enum AegirCommand: String, Codable, Sendable {
     /// root or the registered owner uid on the control socket.
     public var isMutating: Bool {
         switch self {
-        case .jailSet, .jailTest, .updateEngine, .updateModel, .serveStart, .serveStop: true
-        case .ping, .stats, .updateCheck, .modelsList: false
+        case .jailSet, .jailTest, .updateEngine, .updateModel, .updateModels,
+             .serveStart, .serveStop: true
+        case .ping, .stats, .updateCheck, .modelsList, .modelsAvailable: false
         }
     }
 
@@ -810,6 +895,8 @@ public struct AegirStats: Codable, Sendable {
 
 public struct ModelRecord: Codable, Sendable {
     public var repo: String
+    /// GGUF variant within the repo (nil for one-quant-per-repo models).
+    public var variant: String?
     public var revision: String
     /// The resolved commit sha the snapshot was installed from (HF cache layout).
     public var commit: String?
@@ -817,9 +904,15 @@ public struct ModelRecord: Codable, Sendable {
     public var fileCount: Int
     public var installedAt: String
 
-    public init(repo: String, revision: String, commit: String? = nil,
+    /// The full model ID `splash serve --model` takes (repo[:variant]).
+    public var modelID: String {
+        variant.map { "\(repo):\($0)" } ?? repo
+    }
+
+    public init(repo: String, variant: String? = nil, revision: String, commit: String? = nil,
                 sizeBytes: Int, fileCount: Int, installedAt: String) {
-        self.repo = repo; self.revision = revision; self.commit = commit
+        self.repo = repo; self.variant = variant; self.revision = revision
+        self.commit = commit
         self.sizeBytes = sizeBytes; self.fileCount = fileCount
         self.installedAt = installedAt
     }
@@ -858,6 +951,128 @@ public struct EngineManifest: Codable, Sendable {
 
     public init(engines: [String: EnginePin] = [:]) {
         self.engines = engines
+    }
+}
+
+// MARK: - Engine tree layout (Splash 1.9+ ships a full distribution)
+
+/// How an installed engine tree under `engines/splash/<version>/` is
+/// entered. Splash changed distribution format: older releases were a
+/// single `splash` executable; 1.9+ tarballs are a full tree with a
+/// bundled Python (`python/bin/python3`), the CLI (`install/launcher.py`),
+/// the native engine (`engine/splash` + its .metallib files) and server
+/// assets — the entry point must run the CLI, not the native binary.
+public enum EngineLayout: Sendable, Equatable {
+    /// Packaged distribution: run `python/bin/python3 install/launcher.py`.
+    case packagedPython
+    /// Tree with the native engine at `engine/splash` (keep it in place so
+    /// its sibling .metallib files resolve); entry execs it directly.
+    case nativeEngineSubdirectory
+    /// A single `splash` executable at the top of the tree (legacy).
+    case singleBinary
+
+    /// Detect the layout of an extracted/installed engine tree.
+    public static func detect(at root: String) -> EngineLayout? {
+        let fm = FileManager.default
+        let launcher = (root as NSString).appendingPathComponent("install/launcher.py")
+        let python = (root as NSString).appendingPathComponent("python/bin/python3")
+        if fm.fileExists(atPath: launcher), fm.isExecutableFile(atPath: python) {
+            return .packagedPython
+        }
+        let native = (root as NSString).appendingPathComponent("engine/splash")
+        if fm.isExecutableFile(atPath: native) {
+            return .nativeEngineSubdirectory
+        }
+        let single = (root as NSString).appendingPathComponent("splash")
+        if fm.fileExists(atPath: single) {
+            return .singleBinary
+        }
+        return nil
+    }
+
+    /// The text of the root-owned entry script written to
+    /// `<version>/splash` for layouts that need a wrapper. Returns nil for
+    /// `.singleBinary` (the file itself is the entry). The script resolves
+    /// its own real directory (through the `current` symlink) so the tree
+    /// is found no matter what path the caller used.
+    public func entryScript() -> String? {
+        switch self {
+        case .packagedPython:
+            return """
+            #!/bin/sh
+            # Aegir engine entry point — generated by aegird (update broker).
+            # Runs the packaged Splash CLI with the bundled Python.
+            export PYTHONDONTWRITEBYTECODE=1
+            here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+            exec "$here/python/bin/python3" -u "$here/install/launcher.py" "$@"
+
+            """
+        case .nativeEngineSubdirectory:
+            return """
+            #!/bin/sh
+            # Aegir engine entry point — generated by aegird (update broker).
+            # Execs the native engine in place so its .metallib siblings load.
+            here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+            exec "$here/engine/splash" "$@"
+
+            """
+        case .singleBinary:
+            return nil
+        }
+    }
+}
+
+// MARK: - Suggested models (curated list shipped inside the engine tree)
+
+/// One row of the engine's `install/suggested-models.tsv`: the curated
+/// model list Splash itself offers (desktop app + shell completion).
+public struct SuggestedModel: Codable, Sendable, Equatable {
+    /// The ID `splash serve --model` takes (OWNER/REPO[:VARIANT]).
+    public var id: String
+    public var name: String
+    /// Smallest Mac memory in GB the variant is meant for.
+    public var minMemoryGB: Int?
+    /// Download size in whole GB (model + vision projector + draft).
+    public var sizeGB: Int?
+    public var about: String
+
+    public init(id: String, name: String, minMemoryGB: Int? = nil,
+                sizeGB: Int? = nil, about: String = "") {
+        self.id = id; self.name = name
+        self.minMemoryGB = minMemoryGB; self.sizeGB = sizeGB
+        self.about = about
+    }
+}
+
+public enum SuggestedModels {
+    /// Parse the TSV text. Lines starting with `#` are comments; columns are
+    /// MODEL, NAME, MEMORY, SIZE, ABOUT (tab-separated; trailing columns may
+    /// be missing). Malformed lines are skipped.
+    public static func parse(tsv: String) -> [SuggestedModel] {
+        var models: [SuggestedModel] = []
+        for line in tsv.split(separator: "\n", omittingEmptySubsequences: true) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            let columns = line.split(separator: "\t", omittingEmptySubsequences: false)
+            guard columns.count >= 2 else { continue }
+            let id = columns[0].trimmingCharacters(in: .whitespaces)
+            let name = columns[1].trimmingCharacters(in: .whitespaces)
+            guard !id.isEmpty else { continue }
+            let memory = columns.count > 2 ? Int(columns[2].trimmingCharacters(in: .whitespaces)) : nil
+            let size = columns.count > 3 ? Int(columns[3].trimmingCharacters(in: .whitespaces)) : nil
+            let about = columns.count > 4
+                ? columns[4...].joined(separator: "\t").trimmingCharacters(in: .whitespaces)
+                : ""
+            models.append(SuggestedModel(id: id, name: name,
+                                         minMemoryGB: memory, sizeGB: size, about: about))
+        }
+        return models
+    }
+
+    /// The suggested-models file inside an installed engine tree, resolved
+    /// through the `current` symlink. Nil when the engine predates the file.
+    public static func filePath(inEngineTree root: String) -> String {
+        (root as NSString).appendingPathComponent("install/suggested-models.tsv")
     }
 }
 

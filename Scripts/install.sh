@@ -187,10 +187,46 @@ if [[ ! -e "$PREFIX/manifest.json" ]]; then
     echo "wrote empty $PREFIX/manifest.json"
 fi
 
+# Merge the repo-shopped engine pins (sha256 + URL per version, verified
+# against the release's own SHA256SUMS) into the root-owned manifest.
+# Repo pins win for the versions they list; other entries are kept.
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+if [[ -f "$REPO_ROOT/manifest.json" ]]; then
+    python3 - "$PREFIX/manifest.json" "$REPO_ROOT/manifest.json" <<'PY'
+import json, sys
+
+target_path, repo_path = sys.argv[1], sys.argv[2]
+with open(target_path) as f:
+    target = json.load(f)
+with open(repo_path) as f:
+    repo = json.load(f)
+engines = target.setdefault("engines", {})
+added = []
+for version, pin in repo.get("engines", {}).items():
+    if engines.get(version) != pin:
+        engines[version] = pin
+        added.append(version)
+with open(target_path, "w") as f:
+    json.dump(target, f, indent=2)
+    f.write("\n")
+print("merged repo manifest pins: " + (", ".join(sorted(added)) if added else "(already present)"))
+PY
+    chown root:wheel "$PREFIX/manifest.json"
+    chmod 0644 "$PREFIX/manifest.json"
+fi
+
 # --- import an existing engine -------------------------------------------
 
 step "Importing an existing splash engine (if any)"
 
+if [[ -L "$PREFIX/engines/splash/current" ]]; then
+    # An engine is already installed (possibly upgraded via
+    # 'aegir update engine' to a version newer than any local brew copy).
+    # Never re-point current at an older import — that would silently
+    # downgrade the engine on every reinstall.
+    echo "engine already installed (current -> $(readlink "$PREFIX/engines/splash/current")); leaving it alone"
+    echo "      manage engine versions with: aegir update engine [VERSION]"
+else
 SPLASH_SRC=""
 for candidate in /opt/homebrew/bin/splash /usr/local/bin/splash; do
     if [[ -x "$candidate" ]]; then
@@ -260,6 +296,7 @@ PY
         chmod 0600 /var/db/aegir/state.json
         echo "imported splash $VERSION from $SPLASH_SRC (sha256: $SHA256)"
     fi
+fi
 fi
 
 # --- pf.conf anchor ------------------------------------------------------

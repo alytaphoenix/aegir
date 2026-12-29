@@ -41,6 +41,19 @@ if context.stateStore.state.jailOn {
     }
 }
 
+// Detect the installed engine version from the `current` symlink (not from
+// persisted state, which can be stale after a manual flip or a failed
+// update) and sync state so status and update checks tell the truth.
+if let installed = AegirUtil.installedEngineVersion() {
+    if installed != context.stateStore.state.engineVersion {
+        logger.daemon("startup: installed engine is \(installed) (state said \(context.stateStore.state.engineVersion ?? "none")); syncing state")
+        _ = try? context.stateStore.update { $0.engineVersion = installed }
+    }
+    logger.daemon("startup: engine \(installed) installed")
+} else if let recorded = context.stateStore.state.engineVersion {
+    logger.daemon("startup: WARNING state records engine \(recorded) but no installed engine was found")
+}
+
 // Start both socket accept loops.
 let handler = CommandHandler(context: context)
 let statsServer = SocketServer(path: AegirPaths.statsSocket, kind: .stats) { fd in
@@ -63,6 +76,27 @@ do {
 statsServer.startAcceptLoop()
 controlServer.startAcceptLoop()
 logger.daemon("listening on \(AegirPaths.statsSocket) and \(AegirPaths.controlSocket)")
+
+// Best-effort refresh of the latest-known engine release at most once per
+// day, so `aegir status` can show "update available" without a manual
+// `aegir update check`. Runs async after the sockets are up; failures are
+// logged and ignored (the daemon runs as root, which the jail allowlists).
+func shouldRefreshUpdateCheck(_ state: AegirState) -> Bool {
+    guard let last = state.lastUpdateCheck else { return true }
+    let formatter = ISO8601DateFormatter()
+    guard let date = formatter.date(from: last) else { return true }
+    return Date().timeIntervalSince(date) > 24 * 3600
+}
+if shouldRefreshUpdateCheck(context.stateStore.state) {
+    DispatchQueue.global().async {
+        do {
+            _ = try context.updateBroker.checkForUpdates()
+            logger.daemon("startup: background update check complete")
+        } catch {
+            logger.daemon("startup: background update check failed (non-fatal): \(error)")
+        }
+    }
+}
 
 // SIGTERM/SIGINT: remove the socket files and exit 0.
 // The signals are ignored at the BSD level and delivered via dispatch

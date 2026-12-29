@@ -187,6 +187,10 @@ public final class CommandHandler: @unchecked Sendable {
                 try context.updateBroker.updateModel(repo: repo, revision: request.revision,
                                                      includeDraft: !(request.noDraft ?? false))
             }
+        case .updateModels:
+            return Result { try context.updateBroker.updateAllModels() }
+        case .modelsAvailable:
+            return Result { try context.updateBroker.modelsAvailable() }
         case .serveStart:
             guard let model = request.repo, !model.isEmpty else {
                 return .failure(AegirDaemonError.badRequest("serve.start requires the 'repo' field (the model)"))

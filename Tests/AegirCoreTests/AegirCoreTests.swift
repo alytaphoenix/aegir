@@ -508,3 +508,224 @@ final class PathsTests: XCTestCase {
         XCTAssertEqual(AegirPaths.serviceUser, "_splash")
     }
 }
+
+final class ModelIDTests: XCTestCase {
+    func testSplitPlainRepo() {
+        let parts = ModelID.split("mlx-community/Qwen3.8-27B-4bit")
+        XCTAssertEqual(parts?.repo, "mlx-community/Qwen3.8-27B-4bit")
+        XCTAssertNil(parts?.variant)
+    }
+
+    func testSplitVariant() {
+        let parts = ModelID.split("unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M")
+        XCTAssertEqual(parts?.repo, "unsloth/Qwen3.8-27B-GGUF")
+        XCTAssertEqual(parts?.variant, "UD-Q4_K_M")
+    }
+
+    func testSplitRejectsInvalid() {
+        XCTAssertNil(ModelID.split(""))
+        XCTAssertNil(ModelID.split("owner"))
+        XCTAssertNil(ModelID.split("owner/repo:"))
+        XCTAssertNil(ModelID.split("owner/repo:var:extra"))
+        XCTAssertNil(ModelID.split("owner/repo:../etc"))
+        XCTAssertNil(ModelID.split("owner/repo:bad/variant"))
+        XCTAssertNil(ModelID.split("/repo"))
+        XCTAssertNil(ModelID.split("owner/../repo"))
+        XCTAssertNil(ModelID.split("owner/re po"))
+    }
+
+    func testIsValid() {
+        XCTAssertTrue(ModelID.isValid("unsloth/Qwen4-35B-A3B-GGUF:UD-Q2_K_XL"))
+        XCTAssertTrue(ModelID.isValid("mlx-community/Qwen3.8-27B-4bit"))
+        XCTAssertFalse(ModelID.isValid("not-a-repo"))
+    }
+
+    func testWeightFileDetection() {
+        XCTAssertTrue(ModelID.isWeightFile(path: "model.gguf", size: 100))
+        XCTAssertTrue(ModelID.isWeightFile(path: "model-00001-of-00003.safetensors", size: 100))
+        XCTAssertTrue(ModelID.isWeightFile(path: "weights.zip", size: ModelID.largeFileThreshold + 1))
+        XCTAssertFalse(ModelID.isWeightFile(path: "config.json", size: 4096))
+        XCTAssertFalse(ModelID.isWeightFile(path: "chat_template.jinja", size: nil))
+        XCTAssertFalse(ModelID.isWeightFile(path: "README.md", size: 100_000))
+    }
+
+    func testFilterFilesKeepsVariantAndMetadata() {
+        let files: [(path: String, size: Int?)] = [
+            ("Qwen-UD-Q4_K_M.gguf", 16 * 1024 * 1024 * 1024),
+            ("Qwen-UD-Q2_K_XL.gguf", 12 * 1024 * 1024 * 1024),
+            ("Qwen-IQ3_XXS.gguf", 10 * 1024 * 1024 * 1024),
+            ("config.json", 4096),
+            ("chat_template.jinja", 2048),
+        ]
+        let kept = ModelID.filterFiles(files, variant: "UD-Q4_K_M").map { $0.path }
+        XCTAssertEqual(Set(kept), Set(["Qwen-UD-Q4_K_M.gguf", "config.json", "chat_template.jinja"]))
+    }
+
+    func testFilterFilesMatchesSplitAndFolderLayouts() {
+        let files: [(path: String, size: Int?)] = [
+            ("UD-Q4_K_M/model-00001-of-00002.gguf", 8 * 1024 * 1024 * 1024),
+            ("UD-Q4_K_M/model-00002-of-00002.gguf", 8 * 1024 * 1024 * 1024),
+            ("UD-Q2_K_XL/model.gguf", 12 * 1024 * 1024 * 1024),
+            ("tokenizer.json", 1_000_000),
+        ]
+        let kept = ModelID.filterFiles(files, variant: "ud-q4_k_m").map { $0.path }
+        XCTAssertEqual(kept.count, 3)
+        XCTAssertTrue(kept.contains("tokenizer.json"))
+        XCTAssertFalse(kept.contains("UD-Q2_K_XL/model.gguf"))
+    }
+
+    func testFilterFilesCaseInsensitive() {
+        let files: [(path: String, size: Int?)] = [("Model-IQ3_XXS.gguf", 100)]
+        XCTAssertEqual(ModelID.filterFiles(files, variant: "iq3_xxs").count, 1)
+        XCTAssertEqual(ModelID.filterFiles(files, variant: "Q4_K_M").count, 0)
+    }
+}
+
+final class SuggestedModelsTests: XCTestCase {
+    let sample = """
+    # comment line
+    # another comment
+    unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M\tQwen4-35B-A3B\t24\t37\tNewest, 1M-token context
+    mlx-community/Qwen4-35B-A3B-4bit\tQwen4-35B-A3B\t24\t33\tNewest, 1M-token context
+
+    unsloth/flint-GGUF:UD-Q4_K_XL\tFlint\t48\t26\tText only
+    """
+
+    func testParseSkipsCommentsAndBlanks() {
+        let models = SuggestedModels.parse(tsv: sample)
+        XCTAssertEqual(models.count, 3)
+    }
+
+    func testParseColumns() {
+        let models = SuggestedModels.parse(tsv: sample)
+        let first = models[0]
+        XCTAssertEqual(first.id, "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M")
+        XCTAssertEqual(first.name, "Qwen4-35B-A3B")
+        XCTAssertEqual(first.minMemoryGB, 24)
+        XCTAssertEqual(first.sizeGB, 37)
+        XCTAssertEqual(first.about, "Newest, 1M-token context")
+    }
+
+    func testParseMissingTrailingColumns() {
+        let models = SuggestedModels.parse(tsv: "owner/repo\tName")
+        XCTAssertEqual(models.count, 1)
+        XCTAssertNil(models[0].minMemoryGB)
+        XCTAssertNil(models[0].sizeGB)
+        XCTAssertEqual(models[0].about, "")
+    }
+
+    func testParseSkipsMalformedLines() {
+        let models = SuggestedModels.parse(tsv: "justonecolumn\n\t\nowner/repo\tName\t24\t37\tAbout")
+        XCTAssertEqual(models.count, 1)
+        XCTAssertEqual(models[0].id, "owner/repo")
+    }
+
+    func testParseRealEngineFile() throws {
+        // The list shipped inside the 1.9.3 engine tree (kept in the repo
+        // test fixtures would drift; parse the real file when present).
+        let path = "/tmp/splash-193/splash-1.9.3-arm64-macos26/install/suggested-models.tsv"
+        guard let data = FileManager.default.contents(atPath: path),
+              let text = String(data: data, encoding: .utf8) else {
+            throw XCTSkip("engine tree not present")
+        }
+        let models = SuggestedModels.parse(tsv: text)
+        XCTAssertGreaterThan(models.count, 20)
+        XCTAssertTrue(models.allSatisfy { ModelID.isValid($0.id) })
+    }
+}
+
+final class EngineLayoutTests: XCTestCase {
+    private func makeTree(_ files: [String: String]) throws -> String {
+        let root = NSTemporaryDirectory() + "/aegir-layout-test-\(UUID().uuidString)"
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: root, withIntermediateDirectories: true)
+        for (name, content) in files {
+            let path = (root as NSString).appendingPathComponent(name)
+            try fm.createDirectory(atPath: (path as NSString).deletingLastPathComponent,
+                                   withIntermediateDirectories: true)
+            try content.write(toFile: path, atomically: true, encoding: .utf8)
+        }
+        return root
+    }
+
+    func testDetectPackagedPython() throws {
+        let root = try makeTree([
+            "install/launcher.py": "# cli",
+            "python/bin/python3": "#!/bin/sh\n",
+            "engine/splash": "binary",
+        ])
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        // python3 must be executable for detection.
+        chmod(root + "/python/bin/python3", 0o755)
+        XCTAssertEqual(EngineLayout.detect(at: root), .packagedPython)
+        let script = EngineLayout.packagedPython.entryScript()
+        XCTAssertNotNil(script)
+        XCTAssertTrue(script!.contains("python/bin/python3"))
+        XCTAssertTrue(script!.contains("install/launcher.py"))
+        XCTAssertTrue(script!.hasPrefix("#!/bin/sh"))
+    }
+
+    func testDetectNativeEngineSubdirectory() throws {
+        let root = try makeTree(["engine/splash": "binary"])
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        chmod(root + "/engine/splash", 0o755)
+        XCTAssertEqual(EngineLayout.detect(at: root), .nativeEngineSubdirectory)
+        let script = EngineLayout.nativeEngineSubdirectory.entryScript()
+        XCTAssertTrue(script!.contains("engine/splash"))
+    }
+
+    func testDetectSingleBinary() throws {
+        let root = try makeTree(["splash": "binary"])
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        XCTAssertEqual(EngineLayout.detect(at: root), .singleBinary)
+        XCTAssertNil(EngineLayout.singleBinary.entryScript())
+    }
+
+    func testDetectEmptyTree() throws {
+        let root = try makeTree(["README.md": "hi"])
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        XCTAssertNil(EngineLayout.detect(at: root))
+    }
+
+    func testDetectRealEngineTree() throws {
+        let root = "/tmp/splash-193/splash-1.9.3-arm64-macos26"
+        guard FileManager.default.fileExists(atPath: root) else {
+            throw XCTSkip("engine tree not present")
+        }
+        XCTAssertEqual(EngineLayout.detect(at: root), .packagedPython)
+    }
+}
+
+final class ModelRecordTests: XCTestCase {
+    func testModelIDWithVariant() {
+        let record = ModelRecord(repo: "unsloth/Qwen3.8-27B-GGUF", variant: "UD-Q4_K_M",
+                                 revision: "main", sizeBytes: 1, fileCount: 1,
+                                 installedAt: "now")
+        XCTAssertEqual(record.modelID, "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M")
+    }
+
+    func testModelIDWithoutVariant() {
+        let record = ModelRecord(repo: "mlx-community/Qwen3.8-27B-4bit",
+                                 revision: "main", sizeBytes: 1, fileCount: 1,
+                                 installedAt: "now")
+        XCTAssertEqual(record.modelID, "mlx-community/Qwen3.8-27B-4bit")
+    }
+
+    func testDecodesLegacyStateWithoutVariant() throws {
+        // State written before the variant field existed must still decode.
+        let json = #"{"repo":"mlx-community/Qwen3.8-27B-4bit","revision":"main","commit":"abc","sizeBytes":10,"fileCount":2,"installedAt":"2026-12-28T16:08:05Z"}"#
+        let record = try JSONDecoder().decode(ModelRecord.self, from: Data(json.utf8))
+        XCTAssertNil(record.variant)
+        XCTAssertEqual(record.modelID, "mlx-community/Qwen3.8-27B-4bit")
+    }
+
+    func testRoundTripWithVariant() throws {
+        let record = ModelRecord(repo: "unsloth/Qwen3.8-27B-GGUF", variant: "UD-Q4_K_M",
+                                 revision: "main", commit: "abc", sizeBytes: 10,
+                                 fileCount: 2, installedAt: "now")
+        let data = try JSONEncoder().encode(record)
+        let decoded = try JSONDecoder().decode(ModelRecord.self, from: data)
+        XCTAssertEqual(decoded.variant, "UD-Q4_K_M")
+        XCTAssertEqual(decoded.modelID, record.modelID)
+    }
+}

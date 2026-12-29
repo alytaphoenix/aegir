@@ -11,14 +11,18 @@ public struct UpdateCheckResult: Codable, Sendable {
     public var updateAvailable: Bool
     public var lastCheck: String?
     public var models: [ModelRecord]
+    /// Per-model currency (installed commit vs current Hub HEAD).
+    public var modelUpdates: [ModelUpdateStatus]
 
     public init(engineCurrent: String?, engineLatest: String?,
-                updateAvailable: Bool, lastCheck: String?, models: [ModelRecord]) {
+                updateAvailable: Bool, lastCheck: String?, models: [ModelRecord],
+                modelUpdates: [ModelUpdateStatus] = []) {
         self.engineCurrent = engineCurrent
         self.engineLatest = engineLatest
         self.updateAvailable = updateAvailable
         self.lastCheck = lastCheck
         self.models = models
+        self.modelUpdates = modelUpdates
     }
 }
 
@@ -62,6 +66,59 @@ public struct UpdateModelResult: Codable, Sendable {
     }
 }
 
+/// Per-model currency, computed by update.check: the installed commit vs
+/// the commit the revision currently resolves to on the Hub.
+public struct ModelUpdateStatus: Codable, Sendable {
+    public var repo: String
+    public var revision: String
+    public var installedCommit: String?
+    public var latestCommit: String?
+    /// Nil when the check could not determine currency (error set).
+    public var updateAvailable: Bool?
+    public var error: String?
+
+    public init(repo: String, revision: String, installedCommit: String?,
+                latestCommit: String?, updateAvailable: Bool?, error: String? = nil) {
+        self.repo = repo; self.revision = revision
+        self.installedCommit = installedCommit; self.latestCommit = latestCommit
+        self.updateAvailable = updateAvailable; self.error = error
+    }
+}
+
+public struct ModelUpdateFailure: Codable, Sendable {
+    public var repo: String
+    public var error: String
+
+    public init(repo: String, error: String) {
+        self.repo = repo; self.error = error
+    }
+}
+
+/// Result of `aegir update models` (update every installed model).
+public struct UpdateModelsResult: Codable, Sendable {
+    public var updated: [UpdateModelResult]
+    public var failed: [ModelUpdateFailure]
+
+    public init(updated: [UpdateModelResult], failed: [ModelUpdateFailure]) {
+        self.updated = updated; self.failed = failed
+    }
+}
+
+/// Result of `aegir models available`: the curated model list shipped
+/// inside the installed engine tree.
+public struct ModelsAvailableResult: Codable, Sendable {
+    public var models: [SuggestedModel]
+    public var source: String
+    public var engineVersion: String?
+    public var machineMemoryGB: Int?
+
+    public init(models: [SuggestedModel], source: String,
+                engineVersion: String?, machineMemoryGB: Int?) {
+        self.models = models; self.source = source
+        self.engineVersion = engineVersion; self.machineMemoryGB = machineMemoryGB
+    }
+}
+
 /// The update broker: checks GitHub for new engine releases, downloads and
 /// verifies engine/model payloads into the staging area, and installs them.
 /// Runs as root — the pf jail only applies to user _splash. All activity is
@@ -85,7 +142,14 @@ public final class UpdateBroker: @unchecked Sendable {
         let release = try fetchLatestRelease()
         let latest = normalizedVersion(release.tag)
 
-        let current = stateStore.state.engineVersion
+        // Also detect the actually-installed engine (from the current symlink)
+        // so a stale persisted version cannot hide an available update.
+        let installed = AegirUtil.installedEngineVersion()
+        let current = installed ?? stateStore.state.engineVersion
+        if installed != nil, installed != stateStore.state.engineVersion {
+            try stateStore.update { $0.engineVersion = installed }
+            logger.broker("update.check: state engineVersion synced to installed \(installed!)")
+        }
         var updateAvailable = false
         if let current = current {
             updateAvailable = Semver.lessThan(current, latest)
@@ -98,12 +162,34 @@ public final class UpdateBroker: @unchecked Sendable {
         let models = stateStore.state.models
         let lastCheck = stateStore.state.lastUpdateCheck
 
-        logger.broker("update.check: current=\(current ?? "none") latest=\(latest) updateAvailable=\(updateAvailable)")
+        // Per-model currency: resolve each installed revision to its current
+        // Hub commit and compare with the installed snapshot commit. A model
+        // that fails to resolve is reported with its error, not fatal.
+        var modelUpdates: [ModelUpdateStatus] = []
+        for model in models {
+            do {
+                let latestCommit = try resolveCommit(repo: model.repo, revision: model.revision)
+                let available = model.commit.map { $0.lowercased() != latestCommit.lowercased() }
+                modelUpdates.append(ModelUpdateStatus(repo: model.modelID, revision: model.revision,
+                                                      installedCommit: model.commit,
+                                                      latestCommit: latestCommit,
+                                                      updateAvailable: available))
+            } catch {
+                logger.broker("update.check: WARNING could not resolve \(model.repo)@\(model.revision): \(error)")
+                modelUpdates.append(ModelUpdateStatus(repo: model.modelID, revision: model.revision,
+                                                      installedCommit: model.commit,
+                                                      latestCommit: nil, updateAvailable: nil,
+                                                      error: String(describing: error)))
+            }
+        }
+
+        logger.broker("update.check: current=\(current ?? "none") latest=\(latest) updateAvailable=\(updateAvailable) models=\(modelUpdates.count)")
         return try jsonValue(UpdateCheckResult(engineCurrent: current,
                                                engineLatest: latest,
                                                updateAvailable: updateAvailable,
                                                lastCheck: lastCheck,
-                                               models: models))
+                                               models: models,
+                                               modelUpdates: modelUpdates))
     }
 
     // MARK: - update.engine
@@ -175,43 +261,68 @@ public final class UpdateBroker: @unchecked Sendable {
             logger.broker("update.engine: WARNING allowing unpinned download; computed sha256 \(computedSHA)")
         }
 
-        // 6. Extract into staging.
+        // 6. Extract into staging. --strip-components 1 drops the tarball's
+        //    top-level directory so the tree lands directly in extractDir.
         let extractDir = (AegirPaths.stagingDir as NSString).appendingPathComponent("extract-\(version)")
         try? fm.removeItem(atPath: extractDir)
         try fm.createDirectory(atPath: extractDir, withIntermediateDirectories: true)
-        let tar = ProcessUtils.run("/usr/bin/tar", ["-xzf", archivePath, "-C", extractDir])
+        let tar = ProcessUtils.run("/usr/bin/tar",
+                                   ["-xzf", archivePath, "-C", extractDir, "--strip-components", "1"])
         guard tar.exitCode == 0 else {
             throw AegirDaemonError.brokerError("tar -xzf failed: \(tar.errorOutput)")
         }
 
-        // 7. Locate the splash binary inside the extracted tree.
-        guard let binaryPath = findSplashBinary(in: extractDir) else {
-            throw AegirDaemonError.brokerError("no 'splash' binary found in the extracted archive")
+        // 7. Detect the tree layout. Splash 1.9+ ships a full distribution
+        //    (bundled Python + CLI + native engine + metallibs); installing
+        //    only a bare binary out of it would produce a broken engine.
+        guard let layout = EngineLayout.detect(at: extractDir) else {
+            throw AegirDaemonError.brokerError(
+                "unrecognized engine archive layout (expected install/launcher.py, engine/splash or splash at the top level)")
         }
 
-        // 8. Install to /Library/Aegir/engines/splash/<version>/ (root:wheel 0755).
+        // 8. Install the WHOLE tree to /Library/Aegir/engines/splash/<version>/,
+        //    root:wheel, nothing group/other-writable anywhere.
         try fm.createDirectory(atPath: AegirPaths.enginesDir, withIntermediateDirectories: true)
         chmod(AegirPaths.enginesDir, 0o755)
         chownRootWheel(AegirPaths.enginesDir)
         let installDir = (AegirPaths.enginesDir as NSString).appendingPathComponent(version)
-        try fm.createDirectory(atPath: installDir, withIntermediateDirectories: true)
-        chmod(installDir, 0o755)
-        chownRootWheel(installDir)
+        try? fm.removeItem(atPath: installDir)
+        do {
+            try fm.moveItem(atPath: extractDir, toPath: installDir)
+        } catch {
+            // Different volume (staging is under /var/db): copy instead.
+            try fm.copyItem(atPath: extractDir, toPath: installDir)
+            try? fm.removeItem(atPath: extractDir)
+        }
+        let chownResult = ProcessUtils.run("/usr/sbin/chown", ["-R", "root:wheel", installDir])
+        guard chownResult.exitCode == 0 else {
+            throw AegirDaemonError.brokerError("chown -R root:wheel failed: \(chownResult.errorOutput)")
+        }
+        normalizeTreeModes(root: installDir)
+        let chmodResult = ProcessUtils.run("/bin/chmod", ["-R", "go-w", installDir])
+        guard chmodResult.exitCode == 0 else {
+            throw AegirDaemonError.brokerError("chmod -R go-w failed: \(chmodResult.errorOutput)")
+        }
+
+        // 9. Write the entry point <version>/splash (a root-owned wrapper
+        //    script for packaged trees; the binary itself for legacy ones).
+        //    The setuid launcher verifies this file before every exec.
         let installedPath = (installDir as NSString).appendingPathComponent("splash")
-        try? fm.removeItem(atPath: installedPath)
-        try fm.copyItem(atPath: binaryPath, toPath: installedPath)
+        if let script = layout.entryScript() {
+            try script.write(toFile: installedPath, atomically: true, encoding: .utf8)
+        }
         chmod(installedPath, 0o755)
         chownRootWheel(installedPath)
-        logger.broker("update.engine: installed binary at \(installedPath)")
+        logger.broker("update.engine: installed engine tree at \(installDir) (layout: \(layout))")
 
-        // 9. Flip the `current` symlink atomically (temp symlink + rename).
+        // 10. Flip the `current` symlink atomically (temp symlink + rename).
         try flipCurrentSymlink(to: version)
         logger.broker("update.engine: current symlink now points at \(version)")
 
-        // 10. Persist the new engine version.
+        // 11. Persist the new engine version.
         try stateStore.update { $0.engineVersion = version }
 
-        // 11. If allowUnpinned was used, record the computed sha256 + URL in
+        // 12. If allowUnpinned was used, record the computed sha256 + URL in
         //     the manifest so the next run is pinned — and audit-log loudly.
         if pin == nil {
             var updated = manifest
@@ -222,7 +333,7 @@ public final class UpdateBroker: @unchecked Sendable {
             logger.broker("update.engine: ALLOWUNPINNED — recorded new manifest pin sha256=\(computedSHA) url=\(assetURL)")
         }
 
-        // 12. Clean up staging.
+        // 13. Clean up staging.
         try? fm.removeItem(atPath: extractDir)
         try? fm.removeItem(atPath: archivePath)
 
@@ -239,9 +350,23 @@ public final class UpdateBroker: @unchecked Sendable {
 
     public func updateModel(repo: String, revision requestedRevision: String?,
                             includeDraft: Bool = true) throws -> JSONValue {
+        try jsonValue(installModel(repo: repo, revision: requestedRevision,
+                                   includeDraft: includeDraft))
+    }
+
+    /// The result-returning core of update.model (also used by update.models).
+    /// `repo` is a full model ID: OWNER/REPO or OWNER/REPO:VARIANT (GGUF).
+    public func installModel(repo modelID: String, revision requestedRevision: String?,
+                             includeDraft: Bool = true) throws -> UpdateModelResult {
+        guard let parts = ModelID.split(modelID) else {
+            throw AegirDaemonError.badRequest(
+                "invalid model ID: '\(modelID)' (expected OWNER/REPO or OWNER/REPO:VARIANT)")
+        }
+        let repo = parts.repo
+        let variant = parts.variant
         try validateRepo(repo)
         let revision = (requestedRevision?.isEmpty == false) ? requestedRevision! : "main"
-        logger.broker("update.model: repo=\(repo) revision=\(revision)")
+        logger.broker("update.model: repo=\(repo) variant=\(variant ?? "-") revision=\(revision)")
 
         // Resolve the revision to a commit sha up front: the model store is
         // laid out as a standard Hugging Face hub cache
@@ -281,6 +406,28 @@ public final class UpdateBroker: @unchecked Sendable {
         }
         guard !files.isEmpty else {
             throw AegirDaemonError.brokerError("no files listed for \(repo)@\(revision)")
+        }
+
+        // 1b. GGUF variant: keep only the files this variant needs (paths
+        //     containing the variant token) plus metadata, so a multi-quant
+        //     repo does not download every quant. Fail closed when the
+        //     variant matches no weight file, listing what exists.
+        if let variant = variant {
+            let totalCount = files.count
+            let allWeightPaths = files
+                .filter { ModelID.isWeightFile(path: $0.path, size: $0.size) }
+                .map { $0.path }
+            let tuples = files.map { (path: $0.path, size: $0.size) }
+            let keptPaths = Set(ModelID.filterFiles(tuples, variant: variant).map { $0.path })
+            files = files.filter { keptPaths.contains($0.path) }
+            let keptWeight = files.filter { ModelID.isWeightFile(path: $0.path, size: $0.size) }
+            guard !keptWeight.isEmpty else {
+                let sample = allWeightPaths.prefix(8).joined(separator: ", ")
+                throw AegirDaemonError.badRequest(
+                    "no files in \(repo) match variant '\(variant)'; weight files available: \(sample)" +
+                    (allWeightPaths.count > 8 ? ", …" : ""))
+            }
+            logger.broker("update.model: variant '\(variant)' keeps \(files.count) of \(totalCount) files")
         }
 
         // 2. Download each file into the staging snapshot, verifying size
@@ -353,7 +500,7 @@ public final class UpdateBroker: @unchecked Sendable {
         try fm.moveItem(atPath: stagingRoot, toPath: destRoot)
 
         // 5. Upsert the ModelRecord in state.
-        let record = ModelRecord(repo: repo, revision: revision, commit: commit,
+        let record = ModelRecord(repo: repo, variant: variant, revision: revision, commit: commit,
                                  sizeBytes: totalBytes, fileCount: files.count,
                                  installedAt: iso8601Now())
         try stateStore.update { state in
@@ -383,7 +530,7 @@ public final class UpdateBroker: @unchecked Sendable {
                 logger.broker("update.model: draft \(draft) already installed; skipping")
             } else if hubRepoExists(draft) {
                 do {
-                    _ = try updateModel(repo: draft, revision: nil, includeDraft: false)
+                    _ = try installModel(repo: draft, revision: nil, includeDraft: false)
                     draftInstalled = draft
                     logger.broker("update.model: auto-installed draft \(draft) for \(repo)")
                 } catch {
@@ -395,10 +542,62 @@ public final class UpdateBroker: @unchecked Sendable {
             }
         }
 
-        return try jsonValue(UpdateModelResult(repo: repo, revision: revision,
-                                               files: files.count, bytes: totalBytes,
-                                               draft: draftInstalled,
-                                               draftError: draftError))
+        return UpdateModelResult(repo: modelID, revision: revision,
+                                 files: files.count, bytes: totalBytes,
+                                 draft: draftInstalled,
+                                 draftError: draftError)
+    }
+
+    // MARK: - update.models (all installed models)
+
+    /// Update every installed model to the current HEAD of its recorded
+    /// revision. One model's failure does not stop the others; failures are
+    /// collected in the result.
+    public func updateAllModels() throws -> JSONValue {
+        let models = stateStore.state.models
+        guard !models.isEmpty else {
+            throw AegirDaemonError.badRequest("no models installed (install one first: aegir update model OWNER/REPO)")
+        }
+        logger.broker("update.models: refreshing \(models.count) installed model(s)")
+        var updated: [UpdateModelResult] = []
+        var failed: [ModelUpdateFailure] = []
+        for model in models {
+            do {
+                let result = try installModel(repo: model.modelID, revision: model.revision)
+                updated.append(result)
+            } catch {
+                logger.broker("update.models: WARNING \(model.repo) failed: \(error)")
+                failed.append(ModelUpdateFailure(repo: model.repo, error: String(describing: error)))
+            }
+        }
+        logger.broker("update.models: done — \(updated.count) updated, \(failed.count) failed")
+        return try jsonValue(UpdateModelsResult(updated: updated, failed: failed))
+    }
+
+    // MARK: - models.available
+
+    /// The curated model list shipped inside the installed engine tree
+    /// (install/suggested-models.tsv), annotated with this Mac's memory so
+    /// the CLI can mark which models fit.
+    public func modelsAvailable() throws -> JSONValue {
+        let treeRoot = AegirPaths.currentEngineSymlink
+        let tsvPath = SuggestedModels.filePath(inEngineTree: treeRoot)
+        guard let data = FileManager.default.contents(atPath: tsvPath),
+              let text = String(data: data, encoding: .utf8) else {
+            throw AegirDaemonError.brokerError(
+                "the installed engine has no suggested-models list (\(tsvPath)); upgrade the engine: aegir update engine")
+        }
+        let models = SuggestedModels.parse(tsv: text)
+        var memoryGB: Int?
+        var memsize: Int64 = 0
+        var length = MemoryLayout<Int64>.size
+        if sysctlbyname("hw.memsize", &memsize, &length, nil, 0) == 0, memsize > 0 {
+            memoryGB = Int(memsize / (1024 * 1024 * 1024))
+        }
+        logger.broker("models.available: \(models.count) suggestions from \(tsvPath)")
+        return try jsonValue(ModelsAvailableResult(models: models, source: tsvPath,
+                                                   engineVersion: AegirUtil.installedEngineVersion(),
+                                                   machineMemoryGB: memoryGB))
     }
 
     // MARK: - GitHub helpers
@@ -500,18 +699,32 @@ public final class UpdateBroker: @unchecked Sendable {
 
     // MARK: - Install helpers
 
-    private func findSplashBinary(in dir: String) -> String? {
-        guard let enumerator = FileManager.default.enumerator(atPath: dir) else { return nil }
-        for case let name as String in enumerator {
-            guard (name as NSString).lastPathComponent == "splash" else { continue }
-            let fullPath = (dir as NSString).appendingPathComponent(name)
-            var isDirectory: ObjCBool = false
-            if FileManager.default.fileExists(atPath: fullPath, isDirectory: &isDirectory),
-               !isDirectory.boolValue {
-                return fullPath
+    /// Baseline modes for an installed engine tree: directories 0755,
+    /// files 0644, files that had any execute bit 0755. The setuid launcher
+    /// refuses group/other-writable entries, and the engine runs as
+    /// _splash, so the tree must be readable+executable by others but
+    /// writable only by root (chmod -R go-w is applied by the caller).
+    private func normalizeTreeModes(root: String) {
+        let fm = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: root, isDirectory: &isDirectory) else { return }
+        if isDirectory.boolValue {
+            chmod(root, 0o755)
+            guard let enumerator = fm.enumerator(atPath: root) else { return }
+            for case let name as String in enumerator {
+                let fullPath = (root as NSString).appendingPathComponent(name)
+                var subIsDirectory: ObjCBool = false
+                guard fm.fileExists(atPath: fullPath, isDirectory: &subIsDirectory) else { continue }
+                if subIsDirectory.boolValue {
+                    chmod(fullPath, 0o755)
+                } else if let attrs = try? fm.attributesOfItem(atPath: fullPath),
+                          let mode = attrs[.posixPermissions] as? NSNumber {
+                    let existing = mode.intValue
+                    let hadExec = existing & 0o111 != 0
+                    chmod(fullPath, hadExec ? 0o755 : 0o644)
+                }
             }
         }
-        return nil
     }
 
     /// Atomically repoint engines/splash/current at `version`:

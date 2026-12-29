@@ -62,7 +62,12 @@ Created at install time via `dscl`: hidden (uid in 200–499), shell `/usr/bin/f
 ├── bin/aegir-splash                   root:wheel 4755  (setuid launcher)
 ├── manifest.json                      root:wheel 0644  (engine version → sha256 + URL pins)
 └── engines/splash/
-    ├── <version>/splash               root:wheel 0755
+    ├── <version>/                     root:wheel, nothing group/other-writable
+    │   ├── splash                     root:wheel 0755  (entry point: wrapper script or binary)
+    │   ├── install/                   (packaged distros: the Splash CLI, launcher.py)
+    │   ├── python/                    (packaged distros: bundled Python runtime)
+    │   ├── engine/                    (packaged distros: native engine + .metallib)
+    │   └── server/                    (packaged distros: web UI assets)
     └── current -> <version>           root-owned symlink (flipped atomically on update)
 
 /var/db/aegir/                         root:wheel 0755
@@ -174,8 +179,8 @@ Rule counters come from `pfctl -a com.aegir.jail -v -s Rules` — they are the p
 
 ## Update broker
 
-- **Engine**: `update.check` queries `https://api.github.com/repos/incoai/splash/releases/latest`. `update.engine` downloads the release asset to `/var/db/aegir/staging`, verifies sha256 against the root-owned `manifest.json` pin (refuses unpinned versions unless `allowUnpinned`, which is audit-logged), extracts, installs to `/Library/Aegir/engines/splash/<version>/` (root:wheel, 0755), and flips the `current` symlink atomically (temp symlink + rename). The launcher execs through `current`, so the next start uses the new engine; running processes are unaffected.
-- **Models**: `update.model` lists files via the Hugging Face API (`/api/models/{repo}/tree/{revision}?recursive=true`), downloads each to staging, verifies size and sha256 (from the API's LFS metadata) when present, then `chown -R _splash:admin` and installs in HF hub cache layout under `/var/db/aegir/models/` with modes following the jail state (`0700`/`0600` jailed — sudo only; `0750`/`0640` unjailed). Auto-installs the family's DFlash2 draft. Records the revision and commit in `state.json`.
+- **Engine**: `update.check` queries `https://api.github.com/repos/incoai/splash/releases/latest` and also resolves every installed model's revision to its current Hub commit (per-model currency). `update.engine` downloads the release asset to `/var/db/aegir/staging`, verifies sha256 against the root-owned `manifest.json` pin (refuses unpinned versions unless `allowUnpinned`, which is audit-logged and records the computed sha as the new pin), extracts with `--strip-components 1`, and installs the **whole tree** to `/Library/Aegir/engines/splash/<version>/` (root:wheel, `go-w` everywhere). Splash 1.9+ ships a full distribution (bundled Python + CLI + native engine + metallibs), so installing only a bare binary would break it; the broker detects the tree layout (`EngineLayout`) and writes a root-owned entry wrapper at `<version>/splash` that runs the packaged CLI with the bundled Python (legacy single-binary trees keep the binary as the entry). It then flips the `current` symlink atomically (temp symlink + rename). The launcher execs through `current`, so the next start uses the new engine; running processes are unaffected. The daemon also detects the installed version from the `current` symlink at every startup (syncing stale state) and refreshes the latest-known release at most once per day, best-effort. Pins ship in the repo `manifest.json` (verified against each release's own SHA256SUMS) and are merged into the root-owned manifest by install.sh.
+- **Models**: `update.model REPO[:VARIANT]` lists files via the Hugging Face API (`/api/models/{repo}/tree/{revision}?recursive=true`), downloads each to staging, verifies size and sha256 (from the API's LFS metadata) when present, then `chown -R _splash:admin` and installs in HF hub cache layout under `/var/db/aegir/models/` with modes following the jail state (`0700`/`0600` jailed — sudo only; `0750`/`0640` unjailed). A `:VARIANT` suffix (multi-quant GGUF repos) filters the download to the files whose paths contain the variant token plus metadata — fail-closed with a list of available weight files when nothing matches. Auto-installs the family's DFlash2 draft. Records the repo, variant, revision and commit in `state.json`. `update.models` refreshes every installed model; `models.available` serves the curated model list shipped inside the installed engine tree (`install/suggested-models.tsv`), annotated with this Mac's memory.
 - The broker runs as root, which the jail does not restrict — the jail applies only to user `_splash`. All broker activity goes to `broker.log` and `audit.log`.
 
 ## Launcher environment
@@ -186,7 +191,7 @@ Before exec the launcher verifies: the `current` symlink and the resolved binary
 
 ## Install / uninstall
 
-`sudo ./Scripts/install.sh` — builds (or takes prebuilt binaries), creates the `_splash` user/group, the directory tree, imports an existing `splash` from `/opt/homebrew/bin` into the engine store (recording its sha256 in the manifest), adds the pf anchor line to `/etc/pf.conf`, installs the launchd plist, bootstraps the daemon, and optionally turns the jail on.
+`sudo ./Scripts/install.sh` — builds (or takes prebuilt binaries), creates the `_splash` user/group, the directory tree, merges the repo `manifest.json` engine pins into the root-owned manifest, imports an existing `splash` from `/opt/homebrew/bin` into the engine store **only when no engine is installed yet** (recording its sha256 in the manifest; an already-installed engine is never downgraded by a reinstall), adds the pf anchor line to `/etc/pf.conf`, installs the launchd plist, bootstraps the daemon, and optionally turns the jail on.
 
 `sudo ./Scripts/uninstall.sh` — reverses everything (with `--keep-models` to preserve the model store).
 

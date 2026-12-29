@@ -108,6 +108,16 @@ private struct UpdateCheckPayload: Decodable {
     var updateAvailable: Bool?
     var lastCheck: String?
     var models: [ModelRecord]?
+    var modelUpdates: [ModelUpdateStatusPayload]?
+}
+
+private struct ModelUpdateStatusPayload: Decodable {
+    var repo: String?
+    var revision: String?
+    var installedCommit: String?
+    var latestCommit: String?
+    var updateAvailable: Bool?
+    var error: String?
 }
 
 private struct UpdateEnginePayload: Decodable {
@@ -129,6 +139,31 @@ private struct UpdateModelPayload: Decodable {
 
 private struct ModelsListPayload: Decodable {
     var models: [ModelRecord]?
+}
+
+private struct UpdateModelsPayload: Decodable {
+    var updated: [UpdateModelPayload]?
+    var failed: [ModelUpdateFailurePayload]?
+}
+
+private struct ModelUpdateFailurePayload: Decodable {
+    var repo: String?
+    var error: String?
+}
+
+private struct SuggestedModelPayload: Decodable {
+    var id: String?
+    var name: String?
+    var minMemoryGB: Int?
+    var sizeGB: Int?
+    var about: String?
+}
+
+private struct ModelsAvailablePayload: Decodable {
+    var models: [SuggestedModelPayload]?
+    var source: String?
+    var engineVersion: String?
+    var machineMemoryGB: Int?
 }
 
 private struct PingPayload: Decodable {
@@ -469,7 +504,7 @@ enum Commands {
 
     static func update(_ args: [String]) throws {
         guard let subcommand = args.first else {
-            throw UsageError(message: "usage: aegir update check | engine [VERSION] [--allow-unpinned] | model REPO [--revision REV]")
+            throw UsageError(message: "usage: aegir update check | engine [VERSION] [--allow-unpinned] | model REPO[:VARIANT] [--revision REV] | models")
         }
         let rest = Array(args.dropFirst())
         switch subcommand {
@@ -486,12 +521,15 @@ enum Commands {
         case "model":
             let parsed = try Arguments.parse(rest, flags: ["no-draft"], options: ["revision"])
             guard parsed.positionals.count == 1 else {
-                throw UsageError(message: "usage: aegir update model REPO [--revision REV] [--no-draft]")
+                throw UsageError(message: "usage: aegir update model REPO[:VARIANT] [--revision REV] [--no-draft]")
             }
             try updateModel(repo: parsed.positionals[0], revision: parsed.options["revision"],
                             noDraft: parsed.flags.contains("no-draft"))
+        case "models":
+            try requireNoArgs(rest, command: "update models")
+            try updateModels()
         default:
-            throw UsageError(message: "unknown update subcommand '\(subcommand)' (expected check, engine or model)")
+            throw UsageError(message: "unknown update subcommand '\(subcommand)' (expected check, engine, model or models)")
         }
     }
 
@@ -516,10 +554,25 @@ enum Commands {
         print("installed models:")
         if let models = payload.models, !models.isEmpty {
             for model in models {
-                print("  \(model.repo) @ \(model.revision) — \(FormatUtils.humanBytes(model.sizeBytes)), \(model.fileCount) files, installed \(model.installedAt)")
+                print("  \(model.modelID) @ \(model.revision) — \(FormatUtils.humanBytes(model.sizeBytes)), \(model.fileCount) files, installed \(model.installedAt)")
             }
         } else {
             print("  (none)")
+        }
+        if let updates = payload.modelUpdates, !updates.isEmpty {
+            print("model currency:")
+            for status in updates {
+                let repo = status.repo ?? "?"
+                if let error = status.error {
+                    print("  \(repo) — check failed: \(error)")
+                } else if status.updateAvailable == true {
+                    let from = status.installedCommit.map { String($0.prefix(12)) } ?? "unknown"
+                    let to = status.latestCommit.map { String($0.prefix(12)) } ?? "unknown"
+                    print("  \(repo) — UPDATE AVAILABLE (installed \(from), latest \(to)); run: aegir update model \(repo)")
+                } else {
+                    print("  \(repo) — up to date")
+                }
+            }
         }
     }
 
@@ -585,18 +638,87 @@ enum Commands {
 
     // MARK: models
 
+    /// aegir update models — control socket {cmd:update.models}; refreshes
+    /// every installed model to the current HEAD of its revision.
+    static func updateModels() throws {
+        let response = try brokerClient().send(AegirRequest(cmd: .updateModels))
+        guard let data = try checkResponse(response) else {
+            print("model updates complete")
+            return
+        }
+        guard let payload = try? decodePayload(UpdateModelsPayload.self, from: data) else {
+            printRawJSON(data)
+            return
+        }
+        let updated = payload.updated ?? []
+        let failed = payload.failed ?? []
+        for model in updated {
+            print("updated \(model.repo ?? "?") @ \(model.revision ?? "main")" +
+                  (model.files.map { " — \($0) files, \(FormatUtils.humanBytes(model.bytes ?? 0))" } ?? ""))
+        }
+        for failure in failed {
+            Output.err("failed \(failure.repo ?? "?"): \(failure.error ?? "unknown error")")
+        }
+        print("\(updated.count) updated, \(failed.count) failed")
+        if !failed.isEmpty {
+            throw ReportedError()
+        }
+    }
+
     static func models(_ args: [String]) throws {
         guard let subcommand = args.first else {
-            throw UsageError(message: "usage: aegir models list")
+            throw UsageError(message: "usage: aegir models list | available")
         }
         let rest = Array(args.dropFirst())
         switch subcommand {
         case "list":
             try requireNoArgs(rest, command: "models list")
             try modelsList()
+        case "available":
+            try requireNoArgs(rest, command: "models available")
+            try modelsAvailable()
         default:
-            throw UsageError(message: "unknown models subcommand '\(subcommand)' (expected list)")
+            throw UsageError(message: "unknown models subcommand '\(subcommand)' (expected list or available)")
         }
+    }
+
+    /// aegir models available — control socket {cmd:models.available};
+    /// prints the curated model list shipped inside the installed engine,
+    /// marking the models that fit this Mac's memory.
+    static func modelsAvailable() throws {
+        let response = try controlClient().send(AegirRequest(cmd: .modelsAvailable))
+        guard let data = try checkResponse(response) else {
+            throw DaemonError(message: "daemon returned an empty models.available payload")
+        }
+        guard let payload = try? decodePayload(ModelsAvailablePayload.self, from: data) else {
+            printRawJSON(data)
+            return
+        }
+        let models = payload.models ?? []
+        if models.isEmpty {
+            print("no suggested models in the installed engine")
+            return
+        }
+        if let version = payload.engineVersion {
+            print("suggested models (engine \(version))" +
+                  (payload.machineMemoryGB.map { " — this Mac has \($0) GB" } ?? ""))
+        }
+        let rows = models.map { model in
+            let fits: String
+            if let need = model.minMemoryGB, let have = payload.machineMemoryGB {
+                fits = need <= have ? "yes" : "no"
+            } else {
+                fits = "?"
+            }
+            return [model.id ?? "?", model.name ?? "",
+                    model.minMemoryGB.map { "\($0) GB" } ?? "?",
+                    model.sizeGB.map { "\($0) GB" } ?? "?",
+                    fits, model.about ?? ""]
+        }
+        printTable(headers: ["MODEL", "NAME", "MIN RAM", "DOWNLOAD", "FITS", "ABOUT"], rows: rows)
+        print("")
+        print("install one:  aegir update model OWNER/REPO[:VARIANT]")
+        print("serve it:     aegir serve --model OWNER/REPO[:VARIANT]")
     }
 
     /// aegir models list — control socket {cmd:models.list}; prints a table.
@@ -619,7 +741,7 @@ enum Commands {
             return
         }
         let rows = records.map { record in
-            [record.repo, record.revision, FormatUtils.humanBytes(record.sizeBytes),
+            [record.modelID, record.revision, FormatUtils.humanBytes(record.sizeBytes),
              "\(record.fileCount)", record.installedAt]
         }
         printTable(headers: ["REPO", "REVISION", "SIZE", "FILES", "INSTALLED"], rows: rows)
@@ -717,15 +839,19 @@ enum Commands {
           logs --list                           list log file metadata via the stats socket (no sudo needed)
               --file NAME                       log file name within /var/log/aegir
               --follow                          keep polling for appended data until Ctrl-C
-          update check                          show current vs latest engine and installed models
+          update check                          show current vs latest engine, installed models and their currency
           update engine [VERSION] [--allow-unpinned]
                                                 install an engine via the root update broker
                                                 note: unpinned installs are recorded in the audit log
-          update model REPO [--revision REV] [--no-draft]
+          update model REPO[:VARIANT] [--revision REV] [--no-draft]
                                                 install a model via the root update broker;
                                                 the family's DFlash2 draft is auto-installed
-                                                too (small) unless --no-draft is passed
+                                                too (small) unless --no-draft is passed;
+                                                :VARIANT selects one quant of a multi-quant GGUF repo
+          update models                       re-install every installed model at its revision's current HEAD
           models list                           table of installed models
+          models available                      curated model list from the installed engine,
+                                                marked with what fits this Mac's memory
           serve [--foreground] --model REPO [--port N] [--revision REV] [--api-key KEY] [-- EXTRA...]
                                                 run and serve Splash natively inside the jail;
                                                 default: background launchd job (logs via

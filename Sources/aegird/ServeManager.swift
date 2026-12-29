@@ -45,8 +45,8 @@ public final class ServeManager: @unchecked Sendable {
     /// the model repo name is invalid.
     public func start(model: String, revision: String?, port requestedPort: Int?,
                       args passthrough: [String]?, apiKey requestedKey: String?) throws -> JSONValue {
-        guard AegirUtil.isValidRepoName(model) else {
-            throw AegirDaemonError.badRequest("invalid model repo name: '\(model)' (expected owner/name)")
+        guard ModelID.isValid(model) else {
+            throw AegirDaemonError.badRequest("invalid model ID: '\(model)' (expected OWNER/REPO or OWNER/REPO:VARIANT)")
         }
         if jobLoaded() {
             throw AegirDaemonError.badRequest(
