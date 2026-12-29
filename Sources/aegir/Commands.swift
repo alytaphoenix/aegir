@@ -334,6 +334,9 @@ enum Commands {
                 let mark = (check.pass ?? false) ? "PASS" : "FAIL"
                 print("  [\(mark)] \(check.kind ?? "?"): \(check.name ?? "?") — \(check.detail ?? "")")
             }
+            if checks.contains(where: { $0.kind == "limitation" }) {
+                print("note: [limitation] rows are known macOS constraints, not verdict failures — see SECURITY.md")
+            }
         }
         let outboundBlocked = result.outboundBlocked ?? false
         let loopbackAllowed = result.loopbackAllowed ?? false

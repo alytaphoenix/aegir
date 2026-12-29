@@ -123,20 +123,20 @@ final class ProtocolTests: XCTestCase {
 
 final class PFRulesTests: XCTestCase {
     func testJailRulesTextContent() {
-        let text = PFRules.jailRulesText
-        XCTAssertTrue(text.contains("block out proto tcp all user _splash"))
-        XCTAssertTrue(text.contains("block out proto udp all user _splash"))
-        // Loopback passes must be address-qualified: an unqualified
-        // "pass out on lo0" would let hairpin traffic to the machine's
-        // own external IPs through (own-IP traffic routes via lo0).
-        XCTAssertTrue(text.contains("pass out on lo0 proto tcp from 127.0.0.0/8 to 127.0.0.0/8 user _splash"))
-        XCTAssertTrue(text.contains("pass out on lo0 proto udp from 127.0.0.0/8 to 127.0.0.0/8 user _splash"))
-        XCTAssertTrue(text.contains("pass out on lo0 proto tcp from ::1 to ::1 user _splash"))
-        XCTAssertTrue(text.contains("pass out on lo0 proto udp from ::1 to ::1 user _splash"))
-        XCTAssertFalse(text.contains("pass out on lo0 proto { tcp, udp } all"))
+        let text = PFRules.jailRulesText(splashUser: "_splash", allowUIDs: [0, 65, 501])
+        // Fail-closed: the block is UNQUALIFIED (no user qualifier), so a
+        // failed credential lookup still matches it and gets dropped.
+        XCTAssertTrue(text.contains("block drop out proto { tcp, udp, icmp, ipv6-icmp } all"))
+        XCTAssertFalse(text.contains("block drop out proto tcp all user"))
+        // Loopback pass is credential-independent (no user qualifier) and
+        // address-qualified (own-external-IP hairpin via lo0 stays blocked).
+        XCTAssertTrue(text.contains("pass out on lo0 inet proto { tcp, udp, icmp } from 127.0.0.0/8 to 127.0.0.0/8"))
+        XCTAssertTrue(text.contains("pass out on lo0 inet6 proto { tcp, udp, ipv6-icmp } from ::1 to ::1"))
+        // Allowlist pass carries the enumerated uids.
+        XCTAssertTrue(text.contains("pass out proto { tcp, udp, icmp, ipv6-icmp } all user { 0, 65, 501 }"))
         // block must come before pass (last-match-wins semantics)
-        let blockIdx = text.range(of: "block out proto tcp all user _splash")!.lowerBound
-        let passIdx = text.range(of: "pass out on lo0 proto tcp from 127.0.0.0/8")!.lowerBound
+        let blockIdx = text.range(of: "block drop out proto")!.lowerBound
+        let passIdx = text.range(of: "pass out on lo0")!.lowerBound
         XCTAssertLessThan(blockIdx, passIdx)
         // pf's lexer is byte-oriented: keep the generated file pure ASCII.
         XCTAssertTrue(text.unicodeScalars.allSatisfy { $0.isASCII })

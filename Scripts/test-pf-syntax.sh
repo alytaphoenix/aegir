@@ -53,6 +53,12 @@ pass out on lo0 proto udp from 127.0.0.0/8 to 127.0.0.0/8 user _splash
 pass out on lo0 proto tcp from ::1 to ::1 user _splash
 pass out on lo0 proto udp from ::1 to ::1 user _splash')
 
+NAMES+=("FAIL-CLOSED shipped rules: unqualified block + allowlist")
+RULES+=('block drop out proto { tcp, udp, icmp, ipv6-icmp } all
+pass out on lo0 inet proto { tcp, udp, icmp } from 127.0.0.0/8 to 127.0.0.0/8
+pass out on lo0 inet6 proto { tcp, udp, ipv6-icmp } from ::1 to ::1
+pass out proto { tcp, udp, icmp, ipv6-icmp } all user { 0, 65, 501 }')
+
 pass=0 fail=0
 for i in "${!NAMES[@]}"; do
     f="$TMP/rules-$i.conf"

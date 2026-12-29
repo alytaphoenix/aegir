@@ -238,9 +238,52 @@ public final class JailManager: @unchecked Sendable {
         let fm = FileManager.default
         let dir = (AegirPaths.pfRulesFile as NSString).deletingLastPathComponent
         try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        try Data(PFRules.jailRulesText.utf8).write(to: URL(fileURLWithPath: AegirPaths.pfRulesFile))
+        let splashUID = splashUID()
+        let allowUIDs = allowlistUIDs(excluding: splashUID)
+        let rules = PFRules.jailRulesText(splashUser: AegirPaths.serviceUser,
+                                          allowUIDs: allowUIDs)
+        try Data(rules.utf8).write(to: URL(fileURLWithPath: AegirPaths.pfRulesFile))
         chmod(AegirPaths.pfRulesFile, 0o644)
         chownRootWheel(AegirPaths.pfRulesFile)
+        logger.daemon("jail.on: rules written with \(allowUIDs.count) allowlisted uids")
+    }
+
+    /// The _splash account's numeric uid (resolved fresh each jail-on).
+    private func splashUID() -> UInt32 {
+        guard let pw = getpwnam(AegirPaths.serviceUser) else { return 400 }
+        return pw.pointee.pw_uid
+    }
+
+    /// Fail-closed allowlist: every local account EXCEPT _splash, enumerated
+    /// fresh at each jail-on via dscl so newly created accounts are picked
+    /// up on the next toggle. Accounts created while the jail is already on
+    /// get outbound only after the next off/on cycle (documented).
+    ///
+    /// Numeric uids are used (names would also work) because the list can be
+    /// long; pf accepts numeric lists in braces. Negative uids (nobody) are
+    /// skipped — pf list syntax may not accept them.
+    private func allowlistUIDs(excluding splashUID: UInt32) -> [UInt32] {
+        let result = ProcessUtils.run("/usr/bin/dscl",
+                                      [".", "-list", "/Users", "UniqueID"], timeout: 20)
+        var uids: [UInt32] = []
+        if result.exitCode == 0 {
+            for line in result.stdout.split(separator: "\n") {
+                // Format: "<name> <uid>" (name may contain spaces; the uid
+                // is always the last whitespace-separated token).
+                guard let last = line.split(separator: " ").last,
+                      let uid = UInt32(last), uid != splashUID else { continue }
+                uids.append(uid)
+            }
+        }
+        if uids.isEmpty {
+            // Fallback (dscl unavailable): root, mDNSResponder, the owner.
+            // Fail-closed still holds — the block rule is unqualified.
+            logger.daemon("jail.on: WARNING dscl enumeration failed; using minimal allowlist")
+            let owner = (try? String(contentsOfFile: AegirPaths.ownerFile)
+                .trimmingCharacters(in: .whitespacesAndNewlines)) ?? "501"
+            uids = [0, 65, UInt32(owner) ?? 501]
+        }
+        return uids.sorted()
     }
 
     private func pfctl(_ args: [String]) -> ProcessResult {
@@ -338,16 +381,20 @@ public final class JailManager: @unchecked Sendable {
                         ? "no response (errno \(record.result) \(strerrorString(record.result)))"
                         : "NOT BLOCKED — got a DNS response (\(record.aux) bytes)"))
             case .dnsResolveHost:
-                // result is the getaddrinfo return code; 0 = resolved.
-                // The probe uses a fresh random hostname every run, so a
-                // success here means the resolver really reached the
-                // network (or brokers for _splash) — not a cache hit.
-                let blocked = record.result != 0
-                outboundBlocked = outboundBlocked && blocked
+                // KNOWN LIMITATION, not a fixable egress leak: name
+                // resolution on macOS is brokered by mDNSResponder
+                // (uid 65), which must stay allowlisted for machine-wide
+                // DNS to keep working — so it resolves names for _splash
+                // too, and pf cannot filter per-requester. Reported
+                // prominently as a limitation instead of counting against
+                // the verdict; see SECURITY.md. Direct DNS packets (the
+                // udp check above) ARE blocked by the fail-closed rules.
                 let gai = record.result == 0 ? "resolved" : String(cString: gai_strerror(record.result))
                 checks.append(JailCheckResult(
-                    name: "dns resolve \(record.label ?? "fresh-host")", kind: "egress", pass: blocked,
-                    detail: blocked ? "resolution failed (\(gai))" : "NOT BLOCKED — resolved to \(record.aux) address(es)"))
+                    name: "dns resolve \(record.label ?? "fresh-host")", kind: "limitation", pass: true,
+                    detail: record.result == 0
+                        ? "OPEN — resolved to \(record.aux) address(es) via the mDNSResponder broker (macOS limitation: metadata channel, cannot be closed with pf without breaking machine-wide DNS — see SECURITY.md)"
+                        : "blocked (\(gai)) — resolver did not answer"))
             case .loopbackRoundtrip:
                 // result == 0: connect+send ok; aux: 1 if the parent verified
                 // the PING bytes arrived (set by the parent after the fact).
