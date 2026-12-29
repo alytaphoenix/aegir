@@ -63,7 +63,10 @@ public final class StatsProvider: @unchecked Sendable {
     // MARK: - splash
 
     /// `ps -U _splash -o pid= -o %cpu= -o rss= -o etime= -o command=`;
-    /// rss is reported in KB and converted to bytes.
+    /// rss is reported in KB and converted to bytes. Only lines whose
+    /// command is the engine binary count — the service user also owns
+    /// other processes (per-uid distnoted agents etc.) that must not be
+    /// reported as a running engine.
     private func splashProcesses() -> [SplashProcess] {
         let result = ProcessUtils.run("/bin/ps",
             ["-U", AegirPaths.serviceUser,
@@ -82,6 +85,7 @@ public final class StatsProvider: @unchecked Sendable {
                   let rssKB = Int(parts[2]) else { continue }
             let etime = String(parts[3])
             let command = parts[4...].joined(separator: " ")
+            guard AegirUtil.isEngineProcessCommand(command) else { continue }
             processes.append(SplashProcess(pid: pid, cpuPercent: cpu,
                                            memBytes: rssKB * 1024,
                                            etime: etime, command: command))

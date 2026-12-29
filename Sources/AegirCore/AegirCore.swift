@@ -413,6 +413,14 @@ public enum AegirUtil {
 
     /// Hub repo name rules: `owner/name`, alnum plus - _ . per part,
     /// no leading "/", no ".." (path-traversal rejection).
+    /// True if a `ps` command line belongs to the splash engine itself.
+    /// The service user owns other processes too (e.g. a per-uid distnoted
+    /// agent spawned when something ran as _splash), which must not be
+    /// reported as a running engine.
+    public static func isEngineProcessCommand(_ command: String) -> Bool {
+        command.contains(AegirPaths.enginesDir + "/")
+    }
+
     public static func isValidRepoName(_ repo: String) -> Bool {
         guard !repo.isEmpty, !repo.hasPrefix("/"), !repo.contains("..") else { return false }
         let allowed = CharacterSet(charactersIn:

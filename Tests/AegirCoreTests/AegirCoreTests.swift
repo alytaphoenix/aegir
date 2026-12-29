@@ -437,6 +437,18 @@ final class AegirUtilTests: XCTestCase {
         XCTAssertNotEqual(key, AegirUtil.randomHex(bytes: 24))
     }
 
+    func testIsEngineProcessCommand() {
+        // Real engine invocations (launcher execs the versioned binary).
+        XCTAssertTrue(AegirUtil.isEngineProcessCommand(
+            "/Library/Aegir/engines/splash/current/splash serve --model o/r --port 8000"))
+        XCTAssertTrue(AegirUtil.isEngineProcessCommand(
+            "/Library/Aegir/engines/splash/1.4.0/splash --version"))
+        // Other processes owned by the service user must not count.
+        XCTAssertFalse(AegirUtil.isEngineProcessCommand("/usr/sbin/distnoted agent"))
+        XCTAssertFalse(AegirUtil.isEngineProcessCommand("/usr/libexec/lsd"))
+        XCTAssertFalse(AegirUtil.isEngineProcessCommand(""))
+    }
+
     func testRepoValidation() {
         XCTAssertTrue(AegirUtil.isValidRepoName("mlx-community/Qwen3.8-27B-4bit"))
         XCTAssertTrue(AegirUtil.isValidRepoName("incoai/Qwen3.8-27B-DFlash2"))
