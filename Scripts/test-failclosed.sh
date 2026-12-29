@@ -46,7 +46,10 @@ TMP="$(mktemp -d /tmp/aegir-failclosed.XXXXXX)"
 LB_PORT=59995
 
 ensure_jail_anchor() {
-    if [[ -f /var/db/aegir/pf/jail.rules ]] && \
+    # Reload anchor rules after a main-ruleset reload ONLY if the jail is
+    # actually ON — when the jail is off the anchor must stay empty.
+    if grep -q '"jailOn": *true' /var/db/aegir/state.json 2>/dev/null && \
+       [[ -f /var/db/aegir/pf/jail.rules ]] && \
        ! pfctl -a com.aegir.jail -s rules 2>/dev/null | grep -q block; then
         pfctl -a com.aegir.jail -f /var/db/aegir/pf/jail.rules >/dev/null 2>&1
     fi
@@ -151,7 +154,7 @@ echo "== 8. Restoring original ruleset =="
 restore
 trap - EXIT
 echo "unqualified test block rules remaining: $(pfctl -s rules 2>/dev/null | grep -c '^block drop out proto tcp all$') (expect 0)"
-echo "jail anchor block rules after restore: $(pfctl -a com.aegir.jail -s rules 2>/dev/null | grep -c block)"
+echo "jail anchor block rules after restore: $(pfctl -a com.aegir.jail -s rules 2>/dev/null | grep -c block) (expect 0 while jail is off)"
 echo
 echo "Done. Interpretation:"
 echo "  sec4 id1-5 all 60 + id7/id8 = 61 -> escape blocked, RST path works."
